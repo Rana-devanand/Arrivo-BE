@@ -3,8 +3,14 @@ import { z } from 'zod';
 
 import type { Db } from '../db/types.js';
 import { MAX_COUPON_DAYS, couponView } from '../domain/coupons.js';
+import { MEAL_WINDOWS, localClock } from '../domain/meals.js';
+import { clip } from '../lib/wiki.js';
 import { createDiscount, deleteDiscount, listPayments, type BillingConfig } from '../lib/dodo.js';
 import { AppError, badRequest, conflict, forbidden, notFound } from '../lib/errors.js';
+import { errorText, logError, logInfo } from '../lib/log.js';
+import { deliverPlaceAlert, getLandmarkSource } from '../lib/landmarks.js';
+import { deliverMealQuestion } from '../lib/meals.js';
+import { getPushSender, tokenTag } from '../lib/push.js';
 import { requireAuth, userOf } from '../middleware/auth.js';
 import { parse } from '../middleware/errors.js';
 import type { AdminNotificationRow, Journey } from '../types.js';
@@ -67,6 +73,39 @@ const couponSchema = z.object({
 });
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * A test push: to one person's phones (all of them, or the one picked) or to a token pasted in. The token itself is
+ * only ever read here, never returned or logged.
+ */
+const mealTestSchema = z.object({
+  userId: z.string().min(1).max(100),
+  meal: z.enum(['breakfast', 'lunch', 'dinner']).optional(),
+});
+
+const placeTestSchema = z.object({
+  userId: z.string().min(1).max(100),
+  /** The Wikipedia article to use, e.g. "Taj Mahal". */
+  place: z.string().trim().min(2).max(100).default('Taj Mahal'),
+});
+
+const pushTestSchema = z
+  .object({
+    userId: z.string().trim().min(1).max(64).optional(),
+    deviceId: z.string().trim().min(1).max(64).optional(),
+    token: z
+      .string()
+      .trim()
+      .min(20, 'That does not look like a push token.')
+      .max(4096, 'That does not look like a push token.')
+      .regex(/^[\w:.-]+$/, 'That does not look like a push token.')
+      .optional(),
+    title: z.string().trim().min(1, 'Write a title.').max(60, 'The title can be 60 letters at most.'),
+    body: z.string().trim().min(1, 'Write a message.').max(200, 'The message can be 200 letters at most.'),
+    /** Show the "I'm fine" and "Reply" buttons on the phone. */
+    buttons: z.boolean().optional(),
+  })
+  .refine((v) => Boolean(v.userId) !== Boolean(v.token), { message: 'Choose a person or paste a token, not both.' });
 
 export function adminRoutes(db: Db, billing: BillingConfig | null = null): Router {
   const r = Router();
@@ -227,6 +266,132 @@ export function adminRoutes(db: Db, billing: BillingConfig | null = null): Route
       return;
     }
     res.json(couponView(coupon, new Date()));
+  });
+
+  /** The phones a person has registered for push: which kind and when last seen. Never the token. */
+  r.get('/admin/users/:id/devices', async (req, res) => {
+    const id = String(req.params.id);
+    const users = await db.listUsersForAdmin();
+    if (!users.some((u) => u.id === id)) throw notFound('User not found');
+    const devices = await db.listDevicesForAdmin(id);
+    res.json({
+      pushEnabled: getPushSender() !== null,
+      devices: devices.map((d) => ({ id: d.id, platform: d.platform, updatedAt: d.updatedAt })),
+    });
+  });
+
+  /** Sends a test notification to a person's phone. Only a push: nothing is saved in their notification list. */
+  r.post('/admin/push-test', async (req, res) => {
+    const body = parse(pushTestSchema, req.body);
+    const sender = getPushSender();
+    if (!sender) throw new AppError(503, 'push_unavailable', 'Push notifications are not set up on this server yet.');
+
+    const started = Date.now();
+    let tokens: string[];
+    if (body.token) {
+      tokens = [body.token];
+      logInfo(`[push-test] mode=token buttons=${body.buttons === true} token=${tokenTag(body.token)}`);
+    } else {
+      const userId = body.userId ?? '';
+      const users = await db.listUsersForAdmin();
+      if (!users.some((u) => u.id === userId)) throw notFound('User not found');
+      const devices = await db.listDevicesForAdmin(userId);
+      const chosen = body.deviceId ? devices.filter((d) => d.id === body.deviceId) : devices;
+      if (chosen.length === 0) {
+        throw new AppError(
+          409,
+          'no_devices',
+          body.deviceId
+            ? 'That phone is no longer registered. Pick the person again.'
+            : 'This person has no phone registered yet. They need to open the app once and allow notifications.',
+        );
+      }
+      tokens = chosen.map((d) => d.pushToken);
+      logInfo(
+        `[push-test] mode=person buttons=${body.buttons === true} user=${userId} registered=${devices.length} picked=${body.deviceId ?? 'all'} ` +
+          chosen.map((d) => `${d.platform}:${tokenTag(d.pushToken)}:seen=${d.updatedAt}`).join(' '),
+      );
+    }
+
+    let dead: string[];
+    try {
+      dead = await sender.send(
+        tokens,
+        body.buttons
+          ? { title: body.title, body: body.body, data: { type: 'admin_test', actions: 'quick_reply' }, dataOnly: true }
+          : { title: body.title, body: body.body, data: { type: 'admin_test' } },
+      );
+    } catch (e) {
+      logError(`[push] admin test failed reason=${errorText(e)}`);
+      throw new AppError(503, 'push_failed', 'Firebase could not send the notification. Check the Firebase setup on the server.');
+    }
+    // A phone Firebase no longer knows is dropped, the same as for every other push.
+    await Promise.all(dead.map((t) => db.deletePushToken(t)));
+    logInfo(`[push-test] done attempted=${tokens.length} dead=${dead.length} ms=${Date.now() - started}`);
+    res.json({ attempted: tokens.length, rejected: dead.length });
+  });
+
+  /**
+   * Sends a meal question (FR-NOT-17) to a person who has a journey running, now, whatever the time.
+   * It uses the real flow, so answering tells that journey's contacts. Asking the same meal twice
+   * on one local day re-sends the same question.
+   */
+  r.post('/admin/meal-test', async (req, res) => {
+    const body = parse(mealTestSchema, req.body);
+    const open = (await db.listJourneysForAdmin(500)).find((j) => j.ownerId === body.userId && (j.status === 'active' || j.status === 'overdue'));
+    if (!open) throw new AppError(409, 'no_journey', 'This person has no journey running. Start one in the app first (any length).');
+    const { day, minutes } = localClock(Date.now(), open.tzOffsetMinutes);
+    const meal =
+      body.meal ??
+      (['breakfast', 'lunch', 'dinner'] as const).find((m) => minutes >= MEAL_WINDOWS[m].from && minutes < MEAL_WINDOWS[m].to) ??
+      (minutes < 12 * 60 ? 'breakfast' : minutes < 18 * 60 ? 'lunch' : 'dinner');
+    const asked = new Date().toISOString();
+    const checkin =
+      (await db.claimMealCheckin({ journeyId: open.id, ownerId: body.userId, meal, localDay: day, askedAt: asked })) ??
+      (await db.findMealCheckin(open.id, meal, day));
+    if (!checkin) throw new AppError(500, 'meal_failed', 'Could not create the meal question.');
+    let phones: number;
+    try {
+      phones = await deliverMealQuestion(db, open.id, body.userId, checkin);
+    } catch (e) {
+      logError(`[meal-test] push failed reason=${errorText(e)}`);
+      throw new AppError(503, 'push_failed', 'Firebase could not send the notification. Check the Firebase setup on the server.');
+    }
+    logInfo(`[meal-test] user=${body.userId} meal=${meal} phones=${phones}`);
+    res.json({ meal, phones, journeyId: open.id, contacts: open.contactIds.length });
+  });
+
+  /**
+   * Sends a "passing near a famous place" notification (FR-NOT-18) for a Wikipedia article the admin names, to the
+   * person's own phones. It does not need a journey or the person's location, and does not count against the 8 a journey may get.
+   */
+  r.post('/admin/place-test', async (req, res) => {
+    const body = parse(placeTestSchema, req.body);
+    const users = await db.listUsersForAdmin();
+    if (!users.some((u) => u.id === body.userId)) throw notFound('User not found');
+    const wiki = getLandmarkSource();
+    if (!wiki.enabled) throw new AppError(503, 'info_unavailable', 'Place information is not available on this server.');
+    let found;
+    try {
+      found = await wiki.place(body.place);
+    } catch (e) {
+      logError(`[place-test] lookup failed reason=${errorText(e)}`);
+      throw new AppError(503, 'info_unavailable', 'Wikipedia could not be reached. Try again in a moment.');
+    }
+    if (!found) throw notFound('No Wikipedia article was found for that name.');
+    const p = found.value;
+    const phones = await deliverPlaceAlert(db, body.userId, null, {
+      title: p.title,
+      description: p.description,
+      summary: clip(p.extract, 260),
+      image: p.image,
+      url: p.url,
+      fame: 0,
+      lat: 0,
+      lng: 0,
+    });
+    logInfo(`[place-test] user=${body.userId} phones=${phones}`);
+    res.json({ title: p.title, phones, hasImage: Boolean(p.image) });
   });
 
   r.get('/admin/users/:id/journeys', async (req, res) => {

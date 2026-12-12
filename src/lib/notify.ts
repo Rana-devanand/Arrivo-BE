@@ -1,7 +1,8 @@
 import type { Db } from '../db/types.js';
-import type { NewNotification } from '../types.js';
+import type { NewNotification, NotificationType } from '../types.js';
 import { errorText, logError, logInfo } from './log.js';
 import { getPushSender } from './push.js';
+import { cleanParam, getWhatsAppSender } from './whatsapp.js';
 
 /**
  * Writes an in-app notification and pushes it to the person's phones. A failure here
@@ -50,9 +51,53 @@ export async function notifyFollowers(
 ): Promise<void> {
   try {
     const ids = await db.listContactUserIds(ownerId, contactIds);
-    await Promise.all(ids.map((id) => notifyUser(db, id, n)));
+    await Promise.all([...ids.map((id) => notifyUser(db, id, n)), whatsappToContacts(db, ownerId, contactIds, n)]);
   } catch (e) {
     logError(`[notify] could not reach followers: ${errorText(e)}`);
+  }
+}
+
+/** The updates a contact may get on WhatsApp: the same ones they get as a push. Never invitations or admin alerts. */
+const WHATSAPP_TYPES = new Set<NotificationType>([
+  'journey_started',
+  'journey_arrived',
+  'journey_cancelled',
+  'journey_delayed',
+  'journey_progress',
+  'location_stale',
+  'sos',
+]);
+
+/**
+ * Sends the update on WhatsApp to the contacts who agreed to it (FR-NOT-16), people with or without the app.
+ * The text is the notification's own title and body, which already keep to FR-NOT-11 (no coordinates, no
+ * house numbers). Only counts and WhatsApp error codes are logged, never a number or the text.
+ */
+async function whatsappToContacts(
+  db: Db,
+  ownerId: string,
+  contactIds: string[] | undefined,
+  n: NewNotification,
+): Promise<void> {
+  const sender = getWhatsAppSender();
+  if (!sender || !WHATSAPP_TYPES.has(n.type)) return;
+  try {
+    const to = await db.listWhatsAppRecipients(ownerId, contactIds);
+    if (to.length === 0) return;
+    const params = [cleanParam(n.title, 120), cleanParam(n.body, 300)];
+    const codes = new Map<string, number>();
+    let sent = 0;
+    await Promise.all(
+      to.map(async (r) => {
+        const res = await sender.sendTemplate(r.waId, sender.updateTemplate, sender.language, params);
+        if (res.ok) sent++;
+        else codes.set(res.code, (codes.get(res.code) ?? 0) + 1);
+      }),
+    );
+    const why = codes.size ? ` errors=${[...codes].map(([c, k]) => `${c}x${k}`).join(',')}` : '';
+    logInfo(`[whatsapp] type=${n.type} sent=${sent} failed=${to.length - sent}${why}`);
+  } catch (e) {
+    logError(`[whatsapp] failed type=${n.type} reason=${errorText(e)}`);
   }
 }
 

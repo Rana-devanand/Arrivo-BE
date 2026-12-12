@@ -12,6 +12,7 @@ import type { BillingConfig } from './lib/dodo.js';
 import { errorText, logError, logInfo } from './lib/log.js';
 import { fcmSender, setPushSender } from './lib/push.js';
 import { googleRouting, noRouting } from './lib/routing.js';
+import { metaWhatsApp, setWhatsAppSender } from './lib/whatsapp.js';
 import { googleNearbyServices, noNearbyServices } from './lib/nearbyServices.js';
 import { wikipedia } from './lib/wiki.js';
 
@@ -25,23 +26,40 @@ export function billingFrom(config: Config): BillingConfig | null {
     DODO_PRODUCT_PLUS_6_MONTHS: sixMonths,
     DODO_PRODUCT_PLUS_YEARLY: yearly,
   } = config;
-  if (!siteUrl || !apiKey || !webhookSecret || !monthly || !sixMonths || !yearly) {
-    logInfo('[billing] off: set SITE_URL, DODO_API_KEY, DODO_WEBHOOK_SECRET and the three DODO_PRODUCT_PLUS_* ids to turn paid plans on');
+  const passProducts = parsePassProducts(config.DODO_PASS_PRODUCTS);
+  const sellsPasses = Object.keys(passProducts).length > 0;
+  const sellsPlus = !!monthly && !!sixMonths && !!yearly;
+  if (!siteUrl || !apiKey || !webhookSecret || (!sellsPlus && !sellsPasses)) {
+    logInfo('[billing] off: set SITE_URL, DODO_API_KEY, DODO_WEBHOOK_SECRET and DODO_PASS_PRODUCTS (or the three DODO_PRODUCT_PLUS_* ids) to turn paid plans on');
     return null;
   }
-  logInfo(`[billing] on (${config.DODO_MODE} mode)`);
+  logInfo(`[billing] on (${config.DODO_MODE} mode)${sellsPasses ? `, journey passes: ${Object.keys(passProducts).length} products` : ''}`);
   if (config.NODE_ENV === 'production' && config.DODO_MODE === 'test') {
     logInfo('[billing] warning: Dodo is in TEST mode on a production server. Real customers cannot pay until DODO_MODE=live with live keys.');
   }
   const familyYearly = config.DODO_PRODUCT_FAMILY_YEARLY;
-  if (!familyYearly) logInfo('[billing] Arrivo Plus Family is off: set DODO_PRODUCT_FAMILY_YEARLY to sell it');
   return {
     apiKey,
     webhookSecret,
     mode: config.DODO_MODE,
-    products: { monthly, sixMonths, yearly, ...(familyYearly ? { familyYearly } : {}) },
+    // Subscriptions are no longer sold. Without their ids those plans say "not open yet".
+    products: { monthly: monthly ?? '', sixMonths: sixMonths ?? '', yearly: yearly ?? '', ...(familyYearly ? { familyYearly } : {}) },
+    passProducts,
     siteUrl: siteUrl.replace(/\/+$/, ''),
   };
+}
+
+/** The product ids in DODO_PASS_PRODUCTS. A value that is not a JSON object of strings counts as none. */
+function parsePassProducts(raw: string | undefined): Record<string, string> {
+  if (!raw) return {};
+  try {
+    const v = JSON.parse(raw) as unknown;
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+    return Object.fromEntries(Object.entries(v).filter(([, id]) => typeof id === 'string' && id.length > 0)) as Record<string, string>;
+  } catch {
+    logError('[billing] DODO_PASS_PRODUCTS is not valid JSON, so journey passes are off');
+    return {};
+  }
 }
 
 /** Builds the API from environment settings. Shared by the long-running server and Vercel. */
@@ -68,6 +86,21 @@ export function createFromEnv(): { app: Express; db: Db; config: Config; places:
     }
   } else {
     logInfo('[push] off: FIREBASE_SERVICE_ACCOUNT is not set');
+  }
+  if (config.WHATSAPP_ACCESS_TOKEN && config.WHATSAPP_PHONE_NUMBER_ID && config.WHATSAPP_BUSINESS_NUMBER) {
+    setWhatsAppSender(
+      metaWhatsApp({
+        accessToken: config.WHATSAPP_ACCESS_TOKEN,
+        phoneNumberId: config.WHATSAPP_PHONE_NUMBER_ID,
+        businessNumber: config.WHATSAPP_BUSINESS_NUMBER,
+        apiVersion: config.WHATSAPP_API_VERSION,
+        updateTemplate: config.WHATSAPP_TEMPLATE_UPDATE,
+        language: config.WHATSAPP_TEMPLATE_LANG,
+      }),
+    );
+    logInfo('[whatsapp] on: WhatsApp updates are enabled');
+  } else {
+    logInfo('[whatsapp] off: WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID or WHATSAPP_BUSINESS_NUMBER is not set');
   }
   const routesKey =config.GOOGLE_ROUTES_API_KEY || config.GOOGLE_PLACES_API_KEY;
   const routing = routesKey ? googleRouting(routesKey) : noRouting;

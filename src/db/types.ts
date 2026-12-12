@@ -1,5 +1,11 @@
 import type {
   FamilyMember,
+  AdminDevice,
+  MealAnswerKind,
+  PlaceAlertRecord,
+  MealCheckin,
+  Meal,
+  NewPushReply,
   AdminNotificationRow,
   AdminUser,
   AuthUser,
@@ -7,6 +13,7 @@ import type {
   Coupon,
   Household,
   PlanKey,
+  JourneyPass,
   Subscription,
   Contact,
   ContactStatus,
@@ -101,6 +108,15 @@ export interface Db {
   markNotificationsRead(userId: string, ids?: string[]): Promise<void>;
   /** User ids of accepted contacts that have the app. Limited to [contactIds] when given. */
   listContactUserIds(ownerId: string, contactIds?: string[]): Promise<string[]>;
+  /**
+   * The contact with this invite code agrees to WhatsApp updates from [waId] (the number WhatsApp
+   * reports, digits only). Null when no contact has the code.
+   */
+  optInWhatsApp(inviteCode: string, waId: string, nowIso: string): Promise<InviteInfo | null>;
+  /** Switches WhatsApp updates off for every contact that uses this number. Returns how many were on. */
+  optOutWhatsApp(waId: string, nowIso: string): Promise<number>;
+  /** Contacts that agreed to WhatsApp updates and have not stopped them. Limited to [contactIds] when given. */
+  listWhatsAppRecipients(ownerId: string, contactIds?: string[]): Promise<{ contactId: string; name: string; waId: string }[]>;
 
   listRecentPlaces(ownerId: string, limit: number): Promise<RecentPlace[]>;
   /** Adds the place, or bumps its use count when it is already there. */
@@ -147,6 +163,36 @@ export interface Db {
   clearSafetyTimer(ownerId: string): Promise<void>;
 
   upsertDevice(ownerId: string, platform: 'ios' | 'android' | 'web', pushToken: string): Promise<void>;
+  /** Records that this meal was asked about today. Null when it already was (the question is sent once per meal per day). */
+  claimMealCheckin(input: { journeyId: string; ownerId: string; meal: Meal; localDay: string; askedAt: string }): Promise<MealCheckin | null>;
+  /** Places already told about on this journey, oldest first. */
+  listPlaceAlerts(journeyId: string): Promise<PlaceAlertRecord[]>;
+  /** Remembers a place was told about. False when it already was (two uploads at once tell once). */
+  recordPlaceAlert(journeyId: string, placeKey: string, title: string, sentAt: string): Promise<boolean>;
+  getMealCheckin(id: string): Promise<MealCheckin | null>;
+  /** The question already asked for this journey, meal and local day (used by the admin test). */
+  findMealCheckin(journeyId: string, meal: Meal, localDay: string): Promise<MealCheckin | null>;
+  /** Saves an answer. A later answer adds to the earlier one (a reply, then a photo). Null when it is not this person's. */
+  recordMealAnswer(
+    id: string,
+    ownerId: string,
+    a: { answer: MealAnswerKind; replyText: string | null; photoUrl: string | null; answeredAt: string },
+  ): Promise<MealCheckin | null>;
+  /** Saves an answer to a notification with buttons. The same [NewPushReply.clientId] from the same person is saved once. */
+  savePushReply(ownerId: string, input: NewPushReply): Promise<void>;
+  /**
+   * Saves a journey pass. A payment that already made a pass makes no second one: the existing pass comes
+   * back with `created: false` (webhooks are sent more than once).
+   */
+  createJourneyPass(p: Omit<JourneyPass, 'id' | 'createdAt'>): Promise<{ pass: JourneyPass; created: boolean }>;
+  /** Every pass this person bought, newest first. */
+  listJourneyPasses(userId: string): Promise<JourneyPass[]>;
+  /** Remembers which pass a journey was paid from (null: the free journeys of the month). */
+  setJourneyPass(journeyId: string, passId: string | null): Promise<void>;
+  /** Journeys started on each pass, not counting cancelled ones, by pass id. */
+  countJourneysByPass(userId: string): Promise<Record<string, number>>;
+  /** Journeys started since [sinceIso] on no pass (the free ones), not counting cancelled ones. */
+  countFreeJourneysSince(userId: string, sinceIso: string): Promise<number>;
   getSubscription(userId: string): Promise<Subscription | null>;
   getSubscriptionByDodoId(dodoSubscriptionId: string): Promise<Subscription | null>;
   upsertSubscription(sub: Subscription): Promise<void>;
@@ -187,6 +233,8 @@ export interface Db {
   deleteHousehold(ownerId: string): Promise<void>;
 
   listPushTokens(ownerId: string): Promise<string[]>;
+  /** The phones registered for a person, newest first, for the admin push test. */
+  listDevicesForAdmin(ownerId: string): Promise<AdminDevice[]>;
   /** Removes the token. With [ownerId] only that person's copy goes (sign-out). */
   deletePushToken(pushToken: string, ownerId?: string): Promise<void>;
 

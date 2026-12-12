@@ -5,6 +5,7 @@ import type { Db } from '../db/types.js';
 import { LIMITS, PLAN_NAMES, planOf } from '../domain/plans.js';
 import { AppError, badRequest, notFound } from '../lib/errors.js';
 import { newInviteCode } from '../lib/inviteCode.js';
+import { getWhatsAppSender } from '../lib/whatsapp.js';
 import type { Mailer } from '../lib/mailer.js';
 import { requireAuth, userOf } from '../middleware/auth.js';
 import type { AuthUser, Contact } from '../types.js';
@@ -88,6 +89,18 @@ export function contactRoutes(db: Db, opts: { devRoutes: boolean; mailer: Mailer
     await db.removeContactFromOpenJourneys(user.id, id);
     await db.updateContactStatus(user.id, id, 'removed');
     res.status(204).end();
+  });
+
+  /**
+   * The link the traveller shares so a contact can agree to WhatsApp updates (FR-NOT-16). It opens WhatsApp
+   * with "JOIN <invite code>" ready to send. The contact's own message is their opt-in.
+   */
+  r.get('/contacts/:id/whatsapp-link', async (req, res) => {
+    const c = await db.getContact(userOf(req).id, String(req.params.id));
+    if (!c || c.status === 'removed' || !c.inviteCode) throw notFound('Contact not found');
+    const number = getWhatsAppSender()?.businessNumber;
+    if (!number) throw new AppError(503, 'whatsapp_off', 'WhatsApp updates are not set up yet.');
+    res.json({ url: `https://wa.me/${number}?text=${encodeURIComponent(`JOIN ${c.inviteCode}`)}`, optedIn: !!c.whatsappOptedIn });
   });
 
   r.post('/contacts/:id/resend', async (req, res) => {

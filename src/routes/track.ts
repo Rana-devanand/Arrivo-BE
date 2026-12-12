@@ -6,6 +6,7 @@ import { isOpen } from '../domain/journeyRules.js';
 import type { Db } from '../db/types.js';
 import { badRequest, gone, notFound } from '../lib/errors.js';
 import type { PlacesProvider } from '../lib/places.js';
+import { maybeAlertLandmark } from '../lib/landmarks.js';
 import { maybeSendProgress } from '../lib/progress.js';
 import { parse } from '../middleware/errors.js';
 import { pointsSchema } from './journeys.js';
@@ -42,6 +43,7 @@ export function trackRoutes(db: Db, places: PlacesProvider): Router {
     if (sane.length === 0) throw badRequest('Location timestamps are in the future');
     await db.addLocationPoints(j.id, sane);
     await maybeSendProgress(db, places, j, ownerId, sane);
+    await maybeAlertLandmark(db, j, ownerId, sane);
     res.status(202).json({ accepted: sane.length, status: j.status, expectedArrival: j.expectedArrival });
   });
 

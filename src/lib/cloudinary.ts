@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 
 import { AppError } from './errors.js';
 
-export type PhotoKind = 'avatar' | 'plate';
+export type PhotoKind = 'avatar' | 'plate' | 'meal';
 
 export interface UploadTicket {
   uploadUrl: string;
@@ -25,6 +25,7 @@ export interface Cloudinary {
   ticket(userId: string, kind?: PhotoKind): UploadTicket;
   isOwnAvatar(url: string, userId: string): boolean;
   isOwnPlate(url: string, userId: string): boolean;
+  isOwnMeal(url: string, userId: string): boolean;
 }
 
 export const noCloudinary: Cloudinary = {
@@ -34,6 +35,7 @@ export const noCloudinary: Cloudinary = {
   },
   isOwnAvatar: () => false,
   isOwnPlate: () => false,
+  isOwnMeal: () => false,
 };
 
 export function cloudinary(opts: { cloudName: string; apiKey: string; apiSecret: string }): Cloudinary {
@@ -45,7 +47,8 @@ export function cloudinary(opts: { cloudName: string; apiKey: string; apiSecret:
       const timestamp = Math.floor(Date.now() / 1000);
       // A profile photo replaces the old one. Every plate photo is a new file.
       const replace = kind === 'avatar';
-      const publicId = replace ? avatarId(userId) : `arrivo/plates/${userId}/${randomBytes(8).toString('hex')}`;
+      const folder = kind === 'meal' ? 'meals' : 'plates';
+      const publicId = replace ? avatarId(userId) : `arrivo/${folder}/${userId}/${randomBytes(8).toString('hex')}`;
       // Cloudinary signs the sorted "key=value" pairs plus the API secret (SHA-1).
       const toSign = `${replace ? 'invalidate=true&overwrite=true&' : ''}public_id=${publicId}&timestamp=${timestamp}${opts.apiSecret}`;
       return {
@@ -60,5 +63,6 @@ export function cloudinary(opts: { cloudName: string; apiKey: string; apiSecret:
     },
     isOwnAvatar: (url, userId) => url.startsWith(base) && url.includes(`/${avatarId(userId)}`),
     isOwnPlate: (url, userId) => url.startsWith(base) && url.includes(`/arrivo/plates/${userId}/`),
+    isOwnMeal: (url, userId) => url.startsWith(base) && url.includes(`/arrivo/meals/${userId}/`),
   };
 }

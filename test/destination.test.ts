@@ -50,6 +50,7 @@ function fakeWiki(over: Partial<WikiProvider> = {}) {
       calls.photos++;
       return { value: [], complete: true };
     },
+    landmarks: async () => [],
     ...over,
   };
   return { wiki, calls };

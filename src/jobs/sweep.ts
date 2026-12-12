@@ -2,6 +2,8 @@ import type { Db } from '../db/types.js';
 import { errorText, logError, logInfo } from '../lib/log.js';
 import { clock, notifyFollowers, notifyUser } from '../lib/notify.js';
 import type { PlacesProvider } from '../lib/places.js';
+import { maybeAlertLandmark } from '../lib/landmarks.js';
+import { maybeAskMeal } from '../lib/meals.js';
 import { describePlace, maybeSendProgress } from '../lib/progress.js';
 import type { Journey, LocationPoint } from '../types.js';
 
@@ -11,6 +13,7 @@ export const STALE_AFTER_MS = 10 * 60_000;
 export interface SweepResult {
   overdue: number;
   staleAlerts: number;
+  mealQuestions: number;
   checked: number;
 }
 
@@ -29,9 +32,12 @@ export async function sweep(db: Db, places: PlacesProvider, nowMs = Date.now()):
   const overdue = await db.markOverdue(nowIso);
   const journeys = await db.listOpenJourneysForSweep();
   let staleAlerts = 0;
+  let mealQuestions = 0;
   for (const j of journeys) {
     try {
       if (j.sharingPaused) continue;
+      // A meal question does not depend on the location, so it goes before the quiet check.
+      if (await maybeAskMeal(db, j, j.ownerId, nowMs)) mealQuestions++;
       const last = await db.getLastLocation(j.id);
       const lastMs = last ? Date.parse(last.recordedAt) : Date.parse(j.startedAt);
       if (nowMs - lastMs >= STALE_AFTER_MS) {
@@ -42,15 +48,16 @@ export async function sweep(db: Db, places: PlacesProvider, nowMs = Date.now()):
         staleAlerts++;
       } else if (last) {
         await maybeSendProgress(db, places, j, j.ownerId, [last], nowMs);
+        await maybeAlertLandmark(db, j, j.ownerId, [last], nowMs);
       }
     } catch (e) {
       logError(`[sweep] journey ${j.id} failed: ${errorText(e)}`);
     }
   }
-  if (overdue > 0 || staleAlerts > 0) {
-    logInfo(`[sweep] checked=${journeys.length} overdue=${overdue} staleAlerts=${staleAlerts}`);
+  if (overdue > 0 || staleAlerts > 0 || mealQuestions > 0) {
+    logInfo(`[sweep] checked=${journeys.length} overdue=${overdue} staleAlerts=${staleAlerts} mealQuestions=${mealQuestions}`);
   }
-  return { overdue, staleAlerts, checked: journeys.length };
+  return { overdue, staleAlerts, mealQuestions, checked: journeys.length };
 }
 
 async function alertStale(
