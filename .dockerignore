@@ -8,3 +8,14 @@ supabase
 keystash.config.json
 KEYSTASH.md
 *.md
+
+# Never send secrets or local files into the image build
+*-firebase-adminsdk-*.json
+firebase-service-account*.json
+exports/
+.git
+.vercel
+api
+scripts
+DB.sql
+keystash

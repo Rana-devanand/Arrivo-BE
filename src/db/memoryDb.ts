@@ -67,6 +67,8 @@ export class MemoryDb implements Db {
   placeAlerts: { journeyId: string; placeKey: string; title: string; sentAt: string }[] = [];
   pushReplies: (NewPushReply & { ownerId: string; createdAt: string })[] = [];
   devices = new Map<string, { ownerId: string; platform: string; id?: string; updatedAt?: string }>();
+  twoStepPhones = new Map<string, string>();
+  twoStepSessions = new Set<string>();
 
   rejectHint(token: string): string | undefined {
     return token.split('.').length === 3
@@ -784,6 +786,22 @@ export class MemoryDb implements Db {
   async deletePushToken(pushToken: string, ownerId?: string): Promise<void> {
     const d = this.devices.get(pushToken);
     if (d && (ownerId === undefined || d.ownerId === ownerId)) this.devices.delete(pushToken);
+  }
+
+  async getTwoStepPhone(userId: string): Promise<string | null> {
+    return this.twoStepPhones.get(userId) ?? null;
+  }
+
+  async saveTwoStepPhone(userId: string, phone: string): Promise<void> {
+    if (!this.twoStepPhones.has(userId)) this.twoStepPhones.set(userId, phone);
+  }
+
+  async isTwoStepConfirmed(userId: string, sessionKey: string): Promise<boolean> {
+    return this.twoStepSessions.has(`${userId}:${sessionKey}`);
+  }
+
+  async confirmTwoStep(userId: string, sessionKey: string): Promise<void> {
+    this.twoStepSessions.add(`${userId}:${sessionKey}`);
   }
 }
 

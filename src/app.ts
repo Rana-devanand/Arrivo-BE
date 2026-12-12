@@ -15,6 +15,8 @@ import type { RatesProvider } from './lib/rates.js';
 import { noNearbyServices, type NearbyServicesProvider } from './lib/nearbyServices.js';
 import { setLandmarkSource } from './lib/landmarks.js';
 import { noWiki, type WikiProvider } from './lib/wiki.js';
+import { noSmsVerifier, type SmsVerifier } from './lib/smsVerify.js';
+import { twoStepRoutes } from './routes/twoStep.js';
 import { adminRoutes } from './routes/admin.js';
 import { destinationRoutes } from './routes/destination.js';
 import { billingRoutes, type WithRawBody } from './routes/billing.js';
@@ -38,7 +40,7 @@ import { internalRoutes } from './routes/internal.js';
 export function createApp(
   db: Db,
   config: Pick<Config, 'CORS_ORIGINS' | 'ENABLE_DEV_ROUTES' | 'DB_DRIVER'> &
-    Partial<Pick<Config, 'WATCH_BASE_URL' | 'SITE_URL' | 'NODE_ENV' | 'WHATSAPP_APP_SECRET' | 'WHATSAPP_VERIFY_TOKEN'>> & {
+    Partial<Pick<Config, 'REQUIRE_2FA' | 'WATCH_BASE_URL' | 'SITE_URL' | 'NODE_ENV' | 'WHATSAPP_APP_SECRET' | 'WHATSAPP_VERIFY_TOKEN'>> & {
       CRON_SECRET?: string;
     },
   mailer: Mailer = noopMailer,
@@ -47,7 +49,7 @@ export function createApp(
   routing: RoutingProvider = noRouting,
   billing: BillingConfig | null = null,
   rates?: RatesProvider,
-  extras: { wiki?: WikiProvider; nearby?: NearbyServicesProvider } = {},
+  extras: { wiki?: WikiProvider; nearby?: NearbyServicesProvider; sms?: SmsVerifier } = {},
 ): Express {
   // The wiki lookup is shared with the "passing near" notifications (FR-NOT-18), which run outside a request too.
   setLandmarkSource(extras.wiki ?? null);
@@ -56,6 +58,11 @@ export function createApp(
   // Behind a proxy (Vercel, Render...) the real client address is in X-Forwarded-For.
   if (process.env.TRUST_PROXY || process.env.VERCEL) app.set('trust proxy', 1);
   app.use(helmet());
+  // Read by requireAuth: with two-step sign-in on, a token that has not passed the SMS code is refused.
+  app.use((req, _res, next) => {
+    req.twoStepRequired = config.REQUIRE_2FA === 'true';
+    next();
+  });
 
   const origins = config.CORS_ORIGINS.split(',').map((o) => o.trim()).filter(Boolean);
   // The watch page runs on the website and calls this API from the browser.
@@ -107,6 +114,8 @@ export function createApp(
   app.use('/v1', billingRoutes(db, billing, rates));
   // Meta's WhatsApp webhook: public, checked by its own verify token and signature.
   app.use('/v1', whatsappRoutes(db, { verifyToken: config.WHATSAPP_VERIFY_TOKEN, appSecret: config.WHATSAPP_APP_SECRET }));
+  // The SMS code after sign-in. Before every router that needs a confirmed sign-in, so it is reachable without one.
+  app.use('/v1', twoStepRoutes(db, extras.sms ?? noSmsVerifier));
   app.use('/v1', profileRoutes(db, photos));
   app.use('/v1', replyRoutes(db));
   app.use('/v1', mealRoutes(db, { photos }));
