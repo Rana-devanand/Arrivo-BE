@@ -1284,4 +1284,34 @@ export class SupabaseDb implements Db {
     if (ownerId) q = q.eq('owner_id', ownerId);
     check(await q, 'remove device');
   }
+
+  async getTwoStepPhone(userId: string): Promise<string | null> {
+    const { data, error } = await this.sb.from('two_step_phones').select('phone').eq('user_id', userId).maybeSingle();
+    if (error) throw new Error('read two-step phone failed');
+    return (data?.phone as string | undefined) ?? null;
+  }
+
+  async saveTwoStepPhone(userId: string, phone: string): Promise<void> {
+    // The first confirmed number stays; a second call (two requests at once) changes nothing.
+    check(await this.sb.from('two_step_phones').upsert({ user_id: userId, phone }, { onConflict: 'user_id', ignoreDuplicates: true }), 'save two-step phone');
+  }
+
+  async isTwoStepConfirmed(userId: string, sessionKey: string): Promise<boolean> {
+    const { data, error } = await this.sb
+      .from('two_step_sessions')
+      .select('session_key')
+      .eq('user_id', userId)
+      .eq('session_key', sessionKey)
+      .maybeSingle();
+    if (error) throw new Error('read two-step session failed');
+    return !!data;
+  }
+
+  async confirmTwoStep(userId: string, sessionKey: string): Promise<void> {
+    check(
+      await this.sb.from('two_step_sessions').upsert({ user_id: userId, session_key: sessionKey }, { onConflict: 'user_id,session_key', ignoreDuplicates: true }),
+      'confirm two-step',
+    );
+  }
+
 }

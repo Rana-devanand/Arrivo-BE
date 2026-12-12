@@ -15,6 +15,7 @@ import { googleRouting, noRouting } from './lib/routing.js';
 import { metaWhatsApp, setWhatsAppSender } from './lib/whatsapp.js';
 import { googleNearbyServices, noNearbyServices } from './lib/nearbyServices.js';
 import { wikipedia } from './lib/wiki.js';
+import { noSmsVerifier, parseTestNumbers, twilioVerify, withTestNumbers, type SmsVerifier } from './lib/smsVerify.js';
 
 /** Dodo Payments settings, or null when billing is not fully set up (paid plans then say "not open yet"). */
 export function billingFrom(config: Config): BillingConfig | null {
@@ -62,6 +63,24 @@ function parsePassProducts(raw: string | undefined): Record<string, string> {
   }
 }
 
+/** Twilio Verify for the two-step code, with the optional fixed-code test numbers (never in production). */
+export function smsFrom(config: Config): SmsVerifier {
+  let real: SmsVerifier = noSmsVerifier;
+  if (config.TWILIO_ACCOUNT_SID && config.TWILIO_AUTH_TOKEN && config.TWILIO_VERIFY_SERVICE_SID) {
+    real = twilioVerify({ accountSid: config.TWILIO_ACCOUNT_SID, authToken: config.TWILIO_AUTH_TOKEN, serviceSid: config.TWILIO_VERIFY_SERVICE_SID });
+    logInfo('[two-step] SMS codes: on (Twilio Verify)');
+  } else {
+    logInfo('[two-step] SMS codes: off (set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN and TWILIO_VERIFY_SERVICE_SID)');
+  }
+  const tests = parseTestNumbers(config.TWO_STEP_TEST_NUMBERS);
+  if (tests.size > 0 && config.NODE_ENV === 'production') {
+    logError('[two-step] TWO_STEP_TEST_NUMBERS is ignored in production');
+    return real;
+  }
+  if (tests.size > 0) logInfo(`[two-step] ${tests.size} test number(s) use a fixed code and get no SMS`);
+  return withTestNumbers(real, tests);
+}
+
 /** Builds the API from environment settings. Shared by the long-running server and Vercel. */
 export function createFromEnv(): { app: Express; db: Db; config: Config; places: PlacesProvider } {
   const config = loadConfig();
@@ -107,7 +126,7 @@ export function createFromEnv(): { app: Express; db: Db; config: Config; places:
 
   // Wikipedia, Wikidata and Commons need no key. Police and hospital lookups use the Places key.
   const nearby = config.GOOGLE_PLACES_API_KEY ? googleNearbyServices(config.GOOGLE_PLACES_API_KEY) : noNearbyServices;
-  const extras = { wiki: wikipedia(), nearby };
+  const extras = { wiki: wikipedia(), nearby, sms: smsFrom(config) };
 
   return { app: createApp(db, config, mailer, places, photos, routing, billingFrom(config), undefined, extras), db, config, places };
 }

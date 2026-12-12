@@ -12,6 +12,17 @@ const schema = z
     ENABLE_OVERDUE_JOB: z.enum(['true', 'false']).default('false'),
     ENABLE_DEV_ROUTES: z.enum(['true', 'false']).default('false'),
     /**
+     * Two-step sign-in (SMS code after Google, FR-ACC-11). When true, the API only answers a sign-in that has entered the
+     * code texted by Twilio Verify. Turn it on only after the app and the website both ask for the code.
+     */
+    REQUIRE_2FA: z.enum(['true', 'false']).default('false'),
+    /** Twilio Verify, which texts the code. All three are needed. Keep them in this file only, never in the app. */
+    TWILIO_ACCOUNT_SID: z.string().optional(),
+    TWILIO_AUTH_TOKEN: z.string().optional(),
+    TWILIO_VERIFY_SERVICE_SID: z.string().optional(),
+    /** For testing without SMS: '919876543210=123456,...' (digits with country code). Ignored when NODE_ENV is production. */
+    TWO_STEP_TEST_NUMBERS: z.string().optional(),
+    /**
      * Where the public watch page lives (no trailing slash). Leave it unset: in production the
      * links use SITE_URL, and on a developer's machine they use the website run locally.
      * Set it only to force one address.

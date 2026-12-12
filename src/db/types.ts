@@ -238,6 +238,14 @@ export interface Db {
   /** Removes the token. With [ownerId] only that person's copy goes (sign-out). */
   deletePushToken(pushToken: string, ownerId?: string): Promise<void>;
 
+  /** The phone confirmed for two-step sign-in (E.164), or null before the first time. */
+  getTwoStepPhone(userId: string): Promise<string | null>;
+  /** Saves the number the first time it is confirmed. Does nothing if one is already saved. */
+  saveTwoStepPhone(userId: string, phone: string): Promise<void>;
+  /** Whether this sign-in session has entered its SMS code. */
+  isTwoStepConfirmed(userId: string, sessionKey: string): Promise<boolean>;
+  confirmTwoStep(userId: string, sessionKey: string): Promise<void>;
+
   /** Optional: a hint shown to the client when a token is rejected. */
   rejectHint?(token: string): string | undefined;
 }
