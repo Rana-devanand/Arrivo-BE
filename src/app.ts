@@ -13,6 +13,7 @@ import { noRouting, type RoutingProvider } from './lib/routing.js';
 import type { BillingConfig } from './lib/dodo.js';
 import type { RatesProvider } from './lib/rates.js';
 import { noNearbyServices, type NearbyServicesProvider } from './lib/nearbyServices.js';
+import { setLandmarkSource } from './lib/landmarks.js';
 import { noWiki, type WikiProvider } from './lib/wiki.js';
 import { adminRoutes } from './routes/admin.js';
 import { destinationRoutes } from './routes/destination.js';
@@ -27,14 +28,19 @@ import { contactRoutes } from './routes/contacts.js';
 import { invitationRoutes } from './routes/invitations.js';
 import { journeyRoutes } from './routes/journeys.js';
 import { profileRoutes } from './routes/profile.js';
+import { mealRoutes } from './routes/meals.js';
+import { replyRoutes } from './routes/replies.js';
 import { safetyRoutes } from './routes/safety.js';
 import { watchRoutes } from './routes/watch.js';
+import { whatsappRoutes } from './routes/whatsapp.js';
 import { internalRoutes } from './routes/internal.js';
 
 export function createApp(
   db: Db,
   config: Pick<Config, 'CORS_ORIGINS' | 'ENABLE_DEV_ROUTES' | 'DB_DRIVER'> &
-    Partial<Pick<Config, 'WATCH_BASE_URL' | 'SITE_URL' | 'NODE_ENV'>> & { CRON_SECRET?: string },
+    Partial<Pick<Config, 'WATCH_BASE_URL' | 'SITE_URL' | 'NODE_ENV' | 'WHATSAPP_APP_SECRET' | 'WHATSAPP_VERIFY_TOKEN'>> & {
+      CRON_SECRET?: string;
+    },
   mailer: Mailer = noopMailer,
   places: PlacesProvider = noPlaces,
   photos: Cloudinary = noCloudinary,
@@ -43,6 +49,8 @@ export function createApp(
   rates?: RatesProvider,
   extras: { wiki?: WikiProvider; nearby?: NearbyServicesProvider } = {},
 ): Express {
+  // The wiki lookup is shared with the "passing near" notifications (FR-NOT-18), which run outside a request too.
+  setLandmarkSource(extras.wiki ?? null);
   const app = express();
   app.disable('x-powered-by');
   // Behind a proxy (Vercel, Render...) the real client address is in X-Forwarded-For.
@@ -97,7 +105,11 @@ export function createApp(
   // Plans, the website's checkout and Dodo's webhook are public; the routes that need a
   // sign-in say so themselves. It must come before the routers that require one for everything.
   app.use('/v1', billingRoutes(db, billing, rates));
+  // Meta's WhatsApp webhook: public, checked by its own verify token and signature.
+  app.use('/v1', whatsappRoutes(db, { verifyToken: config.WHATSAPP_VERIFY_TOKEN, appSecret: config.WHATSAPP_APP_SECRET }));
   app.use('/v1', profileRoutes(db, photos));
+  app.use('/v1', replyRoutes(db));
+  app.use('/v1', mealRoutes(db, { photos }));
   app.use('/v1', adminRoutes(db, billing));
   app.use('/v1', contactRoutes(db, { devRoutes: config.ENABLE_DEV_ROUTES === 'true', mailer }));
   app.use('/v1', invitationRoutes(db));

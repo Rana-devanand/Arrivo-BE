@@ -10,3 +10,6 @@ dist/
 # Firebase service account keys (full admin access to the project)
 *-firebase-adminsdk-*.json
 firebase-service-account*.json
+
+# Push-token exports (full tokens and emails)
+exports/

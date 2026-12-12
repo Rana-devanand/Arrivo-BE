@@ -23,6 +23,11 @@ export interface BillingConfig {
   products: Record<Exclude<PlanKey, 'familyYearly'>, string> & { familyYearly?: string };
   /** The Arrivo website, without a trailing slash: where people go to pay. */
   siteUrl: string;
+  /**
+   * One-time Dodo products for journey passes, by key ("everyday:1", "everyday:6", "frequent:12", "single"...).
+   * A pack is the product for its group and months, with the number of journeys as the quantity.
+   */
+  passProducts?: Record<string, string>;
 }
 
 const base = (mode: BillingConfig['mode']) =>
@@ -77,6 +82,26 @@ export async function createCheckoutSession(
   const url = out.checkout_url;
   if (typeof url !== 'string' || !url) throw unavailable();
   return { sessionId: typeof out.session_id === 'string' ? out.session_id : null, checkoutUrl: url };
+}
+
+/** Starts a hosted checkout for a one-time journey pass: the product, times the number of journeys. */
+export async function createPassCheckout(
+  cfg: BillingConfig,
+  args: { productId: string; quantity: number; email: string; name?: string; userId: string; label: string },
+): Promise<string> {
+  const out = await call(cfg, '/checkouts', {
+    method: 'POST',
+    body: JSON.stringify({
+      product_cart: [{ product_id: args.productId, quantity: args.quantity }],
+      customer: { email: args.email, ...(args.name ? { name: args.name } : {}) },
+      return_url: `${cfg.siteUrl}/pricing/success`,
+      cancel_url: `${cfg.siteUrl}/pricing/cancelled`,
+      metadata: { user_id: args.userId, kind: 'pass', pass: args.label },
+    }),
+  });
+  const url = out.checkout_url;
+  if (typeof url !== 'string' || !url) throw unavailable();
+  return url;
 }
 
 /**

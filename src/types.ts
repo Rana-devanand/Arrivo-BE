@@ -130,6 +130,23 @@ export interface AdminNotificationRow {
 }
 
 /** One row of the admin dashboard. */
+/** An answer the person gave to a notification with buttons. [clientId] is made by the phone, so a repeat is saved once. */
+export interface NewPushReply {
+  clientId: string;
+  kind: 'im_fine' | 'reply';
+  replyText: string | null;
+  title: string | null;
+  answeredAt: string;
+}
+
+/** A phone registered for push, as the admin screen needs it. [pushToken] stays on the server: it is never sent to a browser. */
+export interface AdminDevice {
+  id: string;
+  platform: 'ios' | 'android' | 'web';
+  updatedAt: string;
+  pushToken: string;
+}
+
 export interface AdminUser {
   id: string;
   displayName: string;
@@ -153,6 +170,8 @@ export interface Contact {
   inviteCode: string | null;
   /** Profile photo of the person, once they have joined Arrivo and set one. */
   avatarUrl?: string | null;
+  /** The contact agreed to journey updates on WhatsApp (FR-NOT-16). Their number itself is never sent to the app. */
+  whatsappOptedIn?: boolean;
   createdAt: string;
 }
 
@@ -169,6 +188,12 @@ export type NotificationType =
   | 'location_stale'
   | 'attachment'
   | 'sos'
+  /** The traveller is asked whether they have eaten (long trips). */
+  | 'meal_checkin'
+  /** The traveller answered a meal question: tells their contacts. */
+  | 'meal_answer'
+  /** A well-known place the traveller is passing (FR-NOT-18). Only ever sent to the traveller. */
+  | 'place_nearby'
   /** Sent to every admin when a person signs in for the very first time (FR-NOT-15). */
   | 'new_user';
 
@@ -257,6 +282,59 @@ export interface Journey {
   staleAlertAt?: string | null;
   /** The traveller paused sharing: silence is expected, not a problem. */
   sharingPaused?: boolean;
+  /** Ask the traveller about breakfast, lunch and dinner on a long trip, and tell their contacts the answer. */
+  mealCheckins: boolean;
+  /** Tell the traveller about well-known places they pass (FR-NOT-18). */
+  placeAlerts: boolean;
+  /** The phone's offset from UTC in minutes when the trip started, to know what time of day it is for them. */
+  tzOffsetMinutes: number | null;
+  /** The journey pass this journey was paid from, or null when it used the free journeys of the month. */
+  passId?: string | null;
+}
+
+/** A place the traveller was told about on a journey. */
+export interface PlaceAlertRecord {
+  placeKey: string;
+  sentAt: string;
+}
+
+/** What a pass is: a pack from one of the two groups, or one journey bought on its own. */
+export type PassKind = 'everyday' | 'frequent' | 'single';
+
+/** Journeys someone paid for once (no renewal). They can be used until [expiresAt]. */
+export interface JourneyPass {
+  id: string;
+  userId: string;
+  kind: PassKind;
+  /** How many months the pass can be used for. */
+  months: number;
+  /** How many journeys it holds. */
+  journeys: number;
+  /** What was paid, in US cents (tax inclusive), as Dodo reported it. */
+  amountCents: number;
+  /** Dodo's payment id: one payment makes one pass, however many times the webhook arrives. */
+  paymentId: string;
+  startsAt: string;
+  expiresAt: string;
+  createdAt: string;
+}
+
+export type Meal = 'breakfast' | 'lunch' | 'dinner';
+export type MealAnswerKind = 'ate' | 'reply' | 'photo';
+
+/** One "have you had lunch?" question to the traveller, and what they answered. One per meal per day. */
+export interface MealCheckin {
+  id: string;
+  journeyId: string;
+  ownerId: string;
+  meal: Meal;
+  /** The traveller's local date, "2026-12-06". */
+  localDay: string;
+  askedAt: string;
+  answeredAt: string | null;
+  answer: MealAnswerKind | null;
+  replyText: string | null;
+  photoUrl: string | null;
 }
 
 /** The traveller picks any interval between these (the app also offers presets). */
@@ -286,6 +364,9 @@ export interface NewJourney {
   destinationAddress: string | null;
   trackToken: string | null;
   updateIntervalMinutes: number | null;
+  mealCheckins: boolean;
+  placeAlerts: boolean;
+  tzOffsetMinutes: number | null;
   contactIds: string[];
 }
 

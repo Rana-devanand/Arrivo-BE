@@ -6,9 +6,12 @@ import { z } from 'zod';
 import { isFinal, isOpen, validateArrival } from '../domain/journeyRules.js';
 import type { Db } from '../db/types.js';
 import type { Cloudinary } from '../lib/cloudinary.js';
-import { badRequest, conflict, notFound } from '../lib/errors.js';
+import { AppError, badRequest, conflict, notFound } from '../lib/errors.js';
+import { journeyAllowance } from '../lib/passes.js';
+import { chooseCredit } from '../domain/passes.js';
 import { clock, notifyFollowers } from '../lib/notify.js';
 import type { PlacesProvider } from '../lib/places.js';
+import { maybeAlertLandmark } from '../lib/landmarks.js';
 import { maybeSendProgress } from '../lib/progress.js';
 import { requireAuth, userOf } from '../middleware/auth.js';
 import { parse } from '../middleware/errors.js';
@@ -56,6 +59,12 @@ const createSchema = z.object({
   createWatchLink: z.boolean().default(false),
   /** Minutes between "on the way" updates to the contacts. Null = no updates. */
   updateIntervalMinutes: z.number().int().min(MIN_PROGRESS_MINUTES).max(MAX_PROGRESS_MINUTES).nullable().default(null),
+  /** Ask about breakfast, lunch and dinner on a trip of 6 hours or more, and tell the contacts the answers. */
+  mealCheckins: z.boolean().default(false),
+  /** Tell the traveller about well-known places they pass. */
+  placeAlerts: z.boolean().default(false),
+  /** The phone's offset from UTC in minutes (India is 330), so meal times are the traveller's own. */
+  tzOffsetMinutes: z.number().int().min(-720).max(840).nullable().default(null),
 });
 
 const listSchema = z.object({
@@ -128,6 +137,15 @@ export function journeyRoutes(db: Db, opts: { watchBaseUrl: string; photos: Clou
     const existing = await db.getOpenJourney(user.id);
     if (existing) throw conflict('You already have a journey in progress', { journeyId: existing.id });
 
+    // Journeys come from the free ones of the month or from a pass (FR-BIL-13). Checked before anything is created.
+    const allowance = await journeyAllowance(db, user.id);
+    const credit = allowance.unlimited ? { passId: null } : chooseCredit(allowance.quota);
+    if (!credit) {
+      throw new AppError(402, 'journey_quota', 'You have used all your journeys. Get a journey pass to start more.', {
+        freeJourneysPerMonth: allowance.quota.freeLimit,
+      });
+    }
+
     const contactIds = [...new Set(body.contactIds)];
     const contacts = await db.listContacts(user.id);
     for (const id of contactIds) {
@@ -159,8 +177,12 @@ export function journeyRoutes(db: Db, opts: { watchBaseUrl: string; photos: Clou
       destinationAddress: body.destinationAddress || null,
       trackToken: randomBytes(24).toString('base64url'),
       updateIntervalMinutes: body.updateIntervalMinutes,
+      mealCheckins: body.mealCheckins,
+      placeAlerts: body.placeAlerts,
+      tzOffsetMinutes: body.tzOffsetMinutes,
       contactIds,
     });
+    if (credit.passId) await db.setJourneyPass(journey.id, credit.passId);
     const watch = body.createWatchLink ? await createLink(journey, user.id) : null;
     // Tell the chosen contacts, and share the ride photo as its own item they can open.
     if (body.notifyOnStart) {
@@ -181,7 +203,7 @@ export function journeyRoutes(db: Db, opts: { watchBaseUrl: string; photos: Clou
       }
     }
     // Contact notifications are sent by the notification service (not built yet).
-    res.status(201).json({ ...journey, watch });
+    res.status(201).json({ ...journey, passId: credit.passId, watch });
   });
 
   r.get('/journeys/active', async (req, res) => {
@@ -274,6 +296,7 @@ export function journeyRoutes(db: Db, opts: { watchBaseUrl: string; photos: Clou
     if (sane.length === 0) throw badRequest('Location timestamps are in the future');
     await db.addLocationPoints(id, sane);
     await maybeSendProgress(db, opts.places, j, user.id, sane);
+    await maybeAlertLandmark(db, j, user.id, sane);
     res.status(202).json({ accepted: sane.length });
   });
 

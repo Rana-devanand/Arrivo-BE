@@ -747,6 +747,7 @@ describe('own email and profile photo', () => {
       ticket: (id: string) => ({ uploadUrl: 'u', apiKey: 'k', timestamp: 1, signature: 's', publicId: `arrivo/avatars/${id}`, overwrite: true, invalidate: true }),
       isOwnAvatar: (url: string, id: string) => url.startsWith('https://res.cloudinary.com/demo/image/upload/') && url.includes(`/arrivo/avatars/${id}`),
       isOwnPlate: (url: string, id: string) => url.startsWith('https://res.cloudinary.com/demo/image/upload/') && url.includes(`/arrivo/plates/${id}/`),
+      isOwnMeal: () => false,
     };
     const app = request(createApp(db, cfg, undefined, undefined, photos));
     expect((await app.post('/v1/me/avatar/ticket').set(A)).body.publicId).toBe('arrivo/avatars/dev-alice');
@@ -828,6 +829,7 @@ describe('route planning and trip extras', () => {
       ticket: (id: string) => ({ uploadUrl: 'u', apiKey: 'k', timestamp: 1, signature: 's', publicId: `arrivo/plates/${id}/x`, overwrite: false, invalidate: false }),
       isOwnAvatar: () => false,
       isOwnPlate: (url: string, id: string) => url.startsWith('https://res.cloudinary.com/demo/image/upload/') && url.includes(`/arrivo/plates/${id}/`),
+      isOwnMeal: () => false,
     };
     const app = request(createApp(db, cfg, undefined, undefined, photos));
     expect((await app.post('/v1/journeys/photo-ticket').set(A)).body.publicId).toBe('arrivo/plates/dev-alice/x');
@@ -882,6 +884,7 @@ describe('notifications and recent places', () => {
       ticket: () => ({ uploadUrl: 'u', apiKey: 'k', timestamp: 1, signature: 's', publicId: 'p', overwrite: false, invalidate: false }),
       isOwnAvatar: () => false,
       isOwnPlate: (url: string, id: string) => url.includes(`/arrivo/plates/${id}/`),
+      isOwnMeal: () => false,
     };
     const app = request(createApp(db, cfg, undefined, undefined, photos));
     // Alice invites Bob by email. Bob sees it before he has answered.
@@ -1077,6 +1080,7 @@ describe('background tracking and contact photos', () => {
       ticket: () => ({ uploadUrl: 'u', apiKey: 'k', timestamp: 1, signature: 's', publicId: 'p', overwrite: true, invalidate: true }),
       isOwnAvatar: (url: string, id: string) => url.includes(`/arrivo/avatars/${id}`),
       isOwnPlate: () => false,
+      isOwnMeal: () => false,
     };
     const app = request(createApp(db, cfg, undefined, undefined, photos));
     const { contact } = await started(app);

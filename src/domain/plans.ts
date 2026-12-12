@@ -1,4 +1,5 @@
 import type { Db } from '../db/types.js';
+import { buildQuota } from './passes.js';
 import type { PlanKey, Subscription } from '../types.js';
 
 /** Arrivo Free, Arrivo Plus, and Arrivo Plus Family (Plus shared with 2 members). */
@@ -118,7 +119,7 @@ export interface PlanDetails {
  * The plan someone is on: their own paid plan first, else Plus through an Arrivo Plus
  * Family they accepted, as long as the owner's plan is still paid.
  */
-export async function planDetails(db: Db, userId: string, now = Date.now()): Promise<PlanDetails> {
+export async function subscriptionPlanDetails(db: Db, userId: string, now = Date.now()): Promise<PlanDetails> {
   const sub = await db.getSubscription(userId);
   if (hasPlus(sub, now)) return { plan: isFamilySub(sub) ? 'family' : 'plus', sub, via: null };
   const membership = await db.getFamilyMembershipOf(userId);
@@ -129,6 +130,19 @@ export async function planDetails(db: Db, userId: string, now = Date.now()): Pro
     }
   }
   return { plan: 'free', sub, via: null };
+}
+
+/**
+ * The plan someone is on, counting journey passes too: while a pass has journeys left and time left,
+ * they have the limits of Plus (10 contacts). Subscriptions bought before passes keep working as before.
+ */
+export async function planDetails(db: Db, userId: string, now = Date.now()): Promise<PlanDetails> {
+  const details = await subscriptionPlanDetails(db, userId, now);
+  if (details.plan !== 'free') return details;
+  const passes = await db.listJourneyPasses(userId);
+  if (passes.length === 0) return details;
+  const used = await db.countJourneysByPass(userId);
+  return buildQuota(passes, used, 0, new Date(now)).passLeft > 0 ? { ...details, plan: 'plus' } : details;
 }
 
 export async function planOf(db: Db, userId: string, now = Date.now()): Promise<PlanId> {

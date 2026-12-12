@@ -67,6 +67,23 @@ export interface PlaceDetail {
   coordinates?: LatLng;
 }
 
+/** A well-known place close to a point, with a short text and a picture, for the "passing near" notification (FR-NOT-18). */
+export interface Landmark {
+  title: string;
+  description?: string;
+  /** The first sentences of the article. */
+  summary: string;
+  /** Wikipedia's picture of it (about 800 px wide). */
+  image?: string;
+  url?: string;
+  /** Wikidata id, to tell places apart. */
+  qid?: string;
+  /** How many Wikipedia languages have an article: the measure of "famous". */
+  fame: number;
+  lat: number;
+  lng: number;
+}
+
 export interface DestinationQuery {
   lat: number;
   lng: number;
@@ -85,13 +102,15 @@ export interface WikiProvider {
   place(title: string): Promise<{ value: PlaceDetail; complete: boolean } | null>;
   /** Freely licensed photos taken within [radiusM] of a point. Slower than the text, so it is its own call. */
   photos(at: LatLng, radiusM: number): Promise<{ value: Photo[]; complete: boolean }>;
+  /** Articles about places within [radiusM] of a point, with their picture and fame. Throws when Wikimedia cannot be reached. */
+  landmarks(at: LatLng, radiusM: number): Promise<Landmark[]>;
 }
 
 const unavailable = async (): Promise<never> => {
   throw new AppError(503, 'info_unavailable', 'Destination information is not available right now.');
 };
 
-export const noWiki: WikiProvider = { enabled: false, destination: unavailable, place: unavailable, photos: unavailable };
+export const noWiki: WikiProvider = { enabled: false, destination: unavailable, place: unavailable, photos: unavailable, landmarks: async () => [] };
 
 // ---------- pure helpers (tested directly) ----------
 
@@ -358,6 +377,55 @@ export function wikipedia(): WikiProvider {
       }));
   }
 
+  /** How many language editions of Wikipedia have an article for each Wikidata item. */
+  async function fameOf(qids: string[]): Promise<Record<string, number>> {
+    if (qids.length === 0) return {};
+    const data = await getJson(WIKIDATA, { action: 'wbgetentities', ids: qids.join('|'), props: 'sitelinks' });
+    const out: Record<string, number> = {};
+    for (const [id, e] of Object.entries((data.entities ?? {}) as Record<string, Json>)) {
+      out[id] = Object.keys((e.sitelinks ?? {}) as Json).filter((k) => /^[a-z_]+wiki$/.test(k) && !/^(commons|species|meta|mediawiki|wikidata)wiki$/.test(k)).length;
+    }
+    return out;
+  }
+
+  async function landmarksNear(at: LatLng, radiusM: number): Promise<Landmark[]> {
+    const data = await getJson(WIKI, {
+      action: 'query',
+      generator: 'geosearch',
+      ggscoord: `${at.lat}|${at.lng}`,
+      ggsradius: radiusM,
+      ggslimit: 20,
+      ggsnamespace: 0,
+      prop: 'coordinates|description|pageimages|pageprops|extracts|info',
+      piprop: 'thumbnail',
+      pithumbsize: 800,
+      pilimit: 20,
+      colimit: 20,
+      ppprop: 'wikibase_item|disambiguation',
+      exintro: 1,
+      explaintext: 1,
+      exsentences: 3,
+      exlimit: 20,
+      inprop: 'url',
+    });
+    const pages = ((data.query?.pages as Json[] | undefined) ?? []).filter((p) => p.coordinates?.[0] && !p.pageprops?.disambiguation);
+    const fame = await fameOf(pages.map((p) => p.pageprops?.wikibase_item as string | undefined).filter((q): q is string => !!q));
+    return pages.map((p) => {
+      const qid = p.pageprops?.wikibase_item as string | undefined;
+      return {
+        title: p.title as string,
+        description: p.description as string | undefined,
+        summary: clip(String(p.extract ?? ''), 260),
+        image: p.thumbnail?.source as string | undefined,
+        url: p.fullurl as string | undefined,
+        qid,
+        fame: qid ? (fame[qid] ?? 0) : 0,
+        lat: p.coordinates[0].lat as number,
+        lng: p.coordinates[0].lon as number,
+      };
+    });
+  }
+
   /** Photos taken near a point (Commons, geotagged). Only freely licensed files with a known licence. */
   async function photosNear(at: LatLng, radius: number, limit: number): Promise<Photo[]> {
     const data = await getJson(COMMONS, {
@@ -431,6 +499,8 @@ export function wikipedia(): WikiProvider {
 
   return {
     enabled: true,
+
+    landmarks: landmarksNear,
 
     async destination(q) {
       const state = { complete: true };

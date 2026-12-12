@@ -1,7 +1,14 @@
 import { randomUUID } from 'node:crypto';
 
 import type {
+  JourneyPass,
   FamilyMember,
+  AdminDevice,
+  Meal,
+  MealAnswerKind,
+  PlaceAlertRecord,
+  MealCheckin,
+  NewPushReply,
   AdminNotificationRow,
   AdminUser,
   AuthUser,
@@ -39,7 +46,14 @@ const OPEN: JourneyStatus[] = ['active', 'overdue'];
  */
 export class MemoryDb implements Db {
   profiles = new Map<string, Profile & { deletionRequested?: boolean; email?: string | null }>();
-  contacts = new Map<string, Contact & { ownerId: string; contactUserId?: string | null }>();
+  contacts = new Map<
+    string,
+    Contact & {
+      ownerId: string;
+      contactUserId?: string | null;
+      whatsapp?: { id: string; inAt: string | null; outAt: string | null };
+    }
+  >();
   journeys = new Map<string, Journey & { ownerId: string }>();
   points = new Map<string, LocationPoint[]>();
   links = new Map<string, WatchLink>();
@@ -49,7 +63,10 @@ export class MemoryDb implements Db {
   saved = new Map<string, SavedPlace & { ownerId: string }>();
   notifications: (AppNotification & { userId: string })[] = [];
   recents = new Map<string, RecentPlace & { ownerId: string }>();
-  devices = new Map<string, { ownerId: string; platform: string }>();
+  mealCheckins: MealCheckin[] = [];
+  placeAlerts: { journeyId: string; placeKey: string; title: string; sentAt: string }[] = [];
+  pushReplies: (NewPushReply & { ownerId: string; createdAt: string })[] = [];
+  devices = new Map<string, { ownerId: string; platform: string; id?: string; updatedAt?: string }>();
 
   rejectHint(token: string): string | undefined {
     return token.split('.').length === 3
@@ -247,6 +264,41 @@ export class MemoryDb implements Db {
       .map((c) => c.contactUserId as string);
   }
 
+  async optInWhatsApp(inviteCode: string, waId: string, nowIso: string): Promise<InviteInfo | null> {
+    for (const c of this.contacts.values()) {
+      if (c.inviteCode === inviteCode && c.status !== 'removed') {
+        c.whatsapp = { id: waId, inAt: nowIso, outAt: null };
+        return { contact: strip(c) as Contact, ownerId: c.ownerId, contactUserId: c.contactUserId ?? null };
+      }
+    }
+    return null;
+  }
+
+  async optOutWhatsApp(waId: string, nowIso: string): Promise<number> {
+    let n = 0;
+    for (const c of this.contacts.values()) {
+      if (c.whatsapp?.id === waId && c.whatsapp.inAt && !c.whatsapp.outAt) {
+        c.whatsapp.outAt = nowIso;
+        n++;
+      }
+    }
+    return n;
+  }
+
+  async listWhatsAppRecipients(ownerId: string, contactIds?: string[]) {
+    if (contactIds && contactIds.length === 0) return [];
+    return [...this.contacts.values()]
+      .filter(
+        (c) =>
+          c.ownerId === ownerId &&
+          (c.status === 'invited' || c.status === 'accepted') &&
+          c.whatsapp?.inAt &&
+          !c.whatsapp.outAt &&
+          (!contactIds || contactIds.includes(c.id)),
+      )
+      .map((c) => ({ contactId: c.id, name: c.name, waId: c.whatsapp!.id }));
+  }
+
   async listRecentPlaces(ownerId: string, limit: number): Promise<RecentPlace[]> {
     return [...this.recents.values()]
       .filter((p) => p.ownerId === ownerId)
@@ -353,6 +405,43 @@ export class MemoryDb implements Db {
     };
     this.journeys.set(j.id, j);
     return strip(j);
+  }
+
+  async createJourneyPass(p: Omit<JourneyPass, 'id' | 'createdAt'>): Promise<{ pass: JourneyPass; created: boolean }> {
+    const existing = this.passes.find((x) => x.paymentId === p.paymentId);
+    if (existing) return { pass: { ...existing }, created: false };
+    const pass: JourneyPass = { ...p, id: randomUUID(), createdAt: new Date().toISOString() };
+    this.passes.push(pass);
+    return { pass: { ...pass }, created: true };
+  }
+
+  async listJourneyPasses(userId: string): Promise<JourneyPass[]> {
+    return this.passes
+      .filter((p) => p.userId === userId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((p) => ({ ...p }));
+  }
+
+  async setJourneyPass(journeyId: string, passId: string | null): Promise<void> {
+    const j = this.journeys.get(journeyId);
+    if (j) j.passId = passId;
+  }
+
+  async countJourneysByPass(userId: string): Promise<Record<string, number>> {
+    const out: Record<string, number> = {};
+    for (const j of this.journeys.values()) {
+      if (j.ownerId !== userId || !j.passId || j.status === 'cancelled') continue;
+      out[j.passId] = (out[j.passId] ?? 0) + 1;
+    }
+    return out;
+  }
+
+  async countFreeJourneysSince(userId: string, sinceIso: string): Promise<number> {
+    let n = 0;
+    for (const j of this.journeys.values()) {
+      if (j.ownerId === userId && !j.passId && j.status !== 'cancelled' && j.startedAt >= sinceIso) n++;
+    }
+    return n;
   }
 
   async claimProgressUpdate(journeyId: string, previous: string | null, nowIso: string): Promise<boolean> {
@@ -477,6 +566,52 @@ export class MemoryDb implements Db {
     this.cache.set(key, { at: Date.now(), value });
   }
 
+  async claimMealCheckin(input: { journeyId: string; ownerId: string; meal: Meal; localDay: string; askedAt: string }): Promise<MealCheckin | null> {
+    if (this.mealCheckins.some((m) => m.journeyId === input.journeyId && m.meal === input.meal && m.localDay === input.localDay)) return null;
+    const row: MealCheckin = { id: randomUUID(), ...input, answeredAt: null, answer: null, replyText: null, photoUrl: null };
+    this.mealCheckins.push(row);
+    return { ...row };
+  }
+
+  async findMealCheckin(journeyId: string, meal: Meal, localDay: string): Promise<MealCheckin | null> {
+    const row = this.mealCheckins.find((m) => m.journeyId === journeyId && m.meal === meal && m.localDay === localDay);
+    return row ? { ...row } : null;
+  }
+
+  async listPlaceAlerts(journeyId: string): Promise<PlaceAlertRecord[]> {
+    return this.placeAlerts.filter((a) => a.journeyId === journeyId).map((a) => ({ placeKey: a.placeKey, sentAt: a.sentAt }));
+  }
+
+  async recordPlaceAlert(journeyId: string, placeKey: string, title: string, sentAt: string): Promise<boolean> {
+    if (this.placeAlerts.some((a) => a.journeyId === journeyId && a.placeKey === placeKey)) return false;
+    this.placeAlerts.push({ journeyId, placeKey, title, sentAt });
+    return true;
+  }
+
+  async getMealCheckin(id: string): Promise<MealCheckin | null> {
+    const row = this.mealCheckins.find((m) => m.id === id);
+    return row ? { ...row } : null;
+  }
+
+  async recordMealAnswer(
+    id: string,
+    ownerId: string,
+    a: { answer: MealAnswerKind; replyText: string | null; photoUrl: string | null; answeredAt: string },
+  ): Promise<MealCheckin | null> {
+    const row = this.mealCheckins.find((m) => m.id === id && m.ownerId === ownerId);
+    if (!row) return null;
+    row.answer = a.answer;
+    row.answeredAt = a.answeredAt;
+    row.replyText = a.replyText ?? row.replyText;
+    row.photoUrl = a.photoUrl ?? row.photoUrl;
+    return { ...row };
+  }
+
+  async savePushReply(ownerId: string, input: NewPushReply): Promise<void> {
+    if (this.pushReplies.some((r) => r.ownerId === ownerId && r.clientId === input.clientId)) return;
+    this.pushReplies.push({ ...input, ownerId, createdAt: new Date().toISOString() });
+  }
+
   async getSafetyTimer(ownerId: string): Promise<string | null> {
     return this.timers.get(ownerId) ?? null;
   }
@@ -486,10 +621,12 @@ export class MemoryDb implements Db {
   }
 
   async upsertDevice(ownerId: string, platform: 'ios' | 'android' | 'web', pushToken: string): Promise<void> {
-    this.devices.set(pushToken, { ownerId, platform });
+    const known = this.devices.get(pushToken);
+    this.devices.set(pushToken, { ownerId, platform, id: known?.id ?? randomUUID(), updatedAt: new Date().toISOString() });
   }
 
   subscriptions = new Map<string, Subscription>();
+  passes: JourneyPass[] = [];
   tickets = new Map<string, BillingTicket>();
   coupons = new Map<string, Coupon>();
   checkouts: { userId: string; email: string; planKey: PlanKey; sessionId: string | null; at: string }[] = [];
@@ -632,13 +769,28 @@ export class MemoryDb implements Db {
     return [...this.devices].filter(([, d]) => d.ownerId === ownerId).map(([token]) => token);
   }
 
+  async listDevicesForAdmin(ownerId: string): Promise<AdminDevice[]> {
+    return [...this.devices]
+      .filter(([, d]) => d.ownerId === ownerId)
+      .map(([token, d]) => ({
+        id: d.id ?? token,
+        platform: d.platform as AdminDevice['platform'],
+        updatedAt: d.updatedAt ?? new Date(0).toISOString(),
+        pushToken: token,
+      }))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
   async deletePushToken(pushToken: string, ownerId?: string): Promise<void> {
     const d = this.devices.get(pushToken);
     if (d && (ownerId === undefined || d.ownerId === ownerId)) this.devices.delete(pushToken);
   }
 }
 
-function strip<T extends { ownerId?: string }>(v: T): Omit<T, 'ownerId'> {
-  const { ownerId: _ownerId, ...rest } = v;
-  return rest;
+function strip<T extends { ownerId?: string; whatsapp?: { inAt: string | null; outAt: string | null } }>(
+  v: T,
+): Omit<T, 'ownerId' | 'whatsapp'> & { whatsappOptedIn?: boolean } {
+  const { ownerId: _ownerId, whatsapp, ...rest } = v;
+  // The number itself stays on the server; the app only learns whether the contact is on.
+  return whatsapp === undefined ? rest : { ...rest, whatsappOptedIn: !!whatsapp.inAt && !whatsapp.outAt };
 }

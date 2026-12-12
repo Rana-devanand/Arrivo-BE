@@ -15,12 +15,26 @@ import {
   planFeatures,
   hasPlus,
 } from '../domain/plans.js';
+import {
+  FREE_JOURNEYS_PER_MONTH,
+  PASS_GROUPS,
+  PASS_MONTHS,
+  SINGLE_PASS,
+  SINGLE_PRODUCT_KEY,
+  UNIT_CENTS,
+  packPriceCents,
+  productKey,
+  savePercent,
+  type PassGroup,
+} from '../domain/passes.js';
+import { applyPassPayment, asChoice, cartOf, journeyAllowance, priceOf, readPassToken, signPassToken, type PassChoice } from '../lib/passes.js';
 import type { Db } from '../db/types.js';
 import { COUNTRIES } from '../domain/countries.js';
 import { isLive } from '../domain/coupons.js';
 import { applyDodoEvent, type DodoEvent } from '../lib/billingEvents.js';
 import {
   createCheckoutSession,
+  createPassCheckout,
   createPortalLink,
   hashTicket,
   newTicketToken,
@@ -44,6 +58,14 @@ const couponCode = z
   .regex(/^[A-Z0-9]{3,16}$/, 'That offer code does not look right.');
 const checkoutSessionSchema = planSchema.extend({ coupon: couponCode.optional() });
 const ticketSchema = checkoutSessionSchema;
+/** What someone is buying: a pack of journeys, or one journey. */
+const passChoiceSchema = z.object({
+  kind: z.enum(['pack', 'single']),
+  group: z.enum(['everyday', 'frequent']).optional(),
+  months: z.number().int().optional(),
+  journeys: z.number().int().optional(),
+});
+const passTokenSchema = z.object({ token: z.string().min(20).max(2000) });
 const checkoutSchema = z.object({
   ticket: z.string().min(20).max(100),
   plan: planKey.optional(),
@@ -152,6 +174,7 @@ export function billingRoutes(
     const user = userOf(req);
     const { plan, sub, via } = await planDetails(db, user.id);
     const used = (await db.listContacts(user.id)).length;
+    const allowance = await journeyAllowance(db, user.id);
     // Plus through someone's Family: their plan's dates, not the member's own.
     const paid = via ? via.ownerSub : sub;
     const owner = via ? (await db.getDisplayName(via.ownerId)) || 'Your family' : null;
@@ -169,6 +192,8 @@ export function billingRoutes(
       // Only the person who pays can manage it.
       canManage: !via && !!sub?.dodoCustomerId,
       familyMemberOf: via ? { ownerName: owner } : null,
+      // Journeys left (FR-BIL-13). `unlimited` is for subscribers from before journey passes.
+      journeys: { unlimited: allowance.unlimited, ...allowance.quota },
     });
   });
 
@@ -250,6 +275,93 @@ export function billingRoutes(
     res.json({ url: await createPortalLink(billing, sub.dodoCustomerId, `${billing.siteUrl}/pricing/success`) });
   });
 
+  /**
+   * Journey passes (FR-BIL-13): journeys paid for once, no renewal. The prices and sizes for the app and the website.
+   * Public. A group or period is `available` only when its Dodo product is set up.
+   */
+  r.get('/billing/packs', (_req, res) => {
+    res.set('Cache-Control', 'public, max-age=300');
+    const groups = (Object.keys(PASS_GROUPS) as PassGroup[]).map((key) => {
+      const g = PASS_GROUPS[key];
+      return {
+        key,
+        name: g.name,
+        tagline: g.tagline,
+        journeys: g.journeys,
+        periods: PASS_MONTHS.map((months) => ({
+          months,
+          unitCents: UNIT_CENTS[key][months],
+          savePercent: savePercent(key, months),
+          available: !!billing?.passProducts?.[productKey(key, months)],
+          prices: g.journeys.map((n) => ({ journeys: n, priceCents: packPriceCents({ group: key, months, journeys: n }) })),
+        })),
+      };
+    });
+    res.json({
+      currency: 'USD',
+      groups,
+      single: { priceCents: SINGLE_PASS.cents, validMonths: SINGLE_PASS.validMonths, available: !!billing?.passProducts?.[SINGLE_PRODUCT_KEY] },
+      freeJourneysPerMonth: FREE_JOURNEYS_PER_MONTH,
+    });
+  });
+
+  /** Checks a choice, opens the Dodo checkout for it and returns where to pay. */
+  async function startPassCheckout(userId: string, email: string, choice: PassChoice): Promise<string> {
+    if (!billing) throw notSetUp();
+    const cart = cartOf(billing, choice);
+    if (!cart) throw new AppError(503, 'billing_unavailable', 'This pass is not open yet. Please check back soon.');
+    const name = (await db.getDisplayName(userId)) || undefined;
+    const label = choice.kind === 'single' ? 'single' : `${choice.group}:${choice.months}:${choice.journeys}`;
+    return createPassCheckout(billing, { ...cart, email, name, userId, label });
+  }
+
+  function choiceOf(body: unknown): PassChoice {
+    const choice = asChoice(parse(passChoiceSchema, body ?? {}));
+    if (!choice) throw badRequest('That pass is not one we sell.');
+    return choice;
+  }
+
+  /** Step 1 from the app: a signed pass to the website that says who is buying what. Nothing is stored. */
+  r.post(
+    '/billing/pass-ticket',
+    rateLimit({ windowMs: 60_000, limit: 10, standardHeaders: 'draft-7', legacyHeaders: false }),
+    auth,
+    async (req, res) => {
+      if (!billing) throw notSetUp();
+      const user = userOf(req);
+      if (!user.email) throw badRequest('Your account has no email address. Add one to buy journeys.');
+      const choice = choiceOf(req.body);
+      if (!cartOf(billing, choice)) throw new AppError(503, 'billing_unavailable', 'This pass is not open yet. Please check back soon.');
+      const token = signPassToken(billing, user.id, user.email, choice);
+      res.status(201).json({ url: `${billing.siteUrl}/pricing?pass=${token}`, expiresInMinutes: 30 });
+    },
+  );
+
+  /** Step 2 (called by the website): the signed pass becomes a Dodo checkout. */
+  r.post(
+    '/billing/pass-checkout',
+    rateLimit({ windowMs: 60_000, limit: 20, standardHeaders: 'draft-7', legacyHeaders: false }),
+    async (req, res) => {
+      if (!billing) throw notSetUp();
+      const { token } = parse(passTokenSchema, req.body);
+      const pass = readPassToken(billing, token);
+      if (!pass) throw gone('This link has expired. Open Arrivo and choose your journeys again.');
+      res.status(201).json({ checkoutUrl: await startPassCheckout(pass.userId, pass.email, pass.choice), priceCents: priceOf(pass.choice) });
+    },
+  );
+
+  /** The same for someone signed in on the website: their own token says who is buying. */
+  r.post(
+    '/billing/pass-checkout-session',
+    rateLimit({ windowMs: 60_000, limit: 10, standardHeaders: 'draft-7', legacyHeaders: false }),
+    auth,
+    async (req, res) => {
+      const user = userOf(req);
+      if (!user.email) throw badRequest('Your account has no email address. Add one to buy journeys.');
+      res.status(201).json({ checkoutUrl: await startPassCheckout(user.id, user.email, choiceOf(req.body)) });
+    },
+  );
+
   /** Step 3: Dodo's report of what happened. Signed; anything unsigned is refused. */
   r.post('/billing/webhook', async (req, res) => {
     if (!billing) throw notSetUp();
@@ -270,7 +382,9 @@ export function billingRoutes(
       logError('[billing] webhook refused: bad or missing signature');
       throw new AppError(401, 'unauthorized', 'Invalid signature');
     }
-    const result = await applyDodoEvent(db, billing, req.body as DodoEvent);
+    const event = req.body as DodoEvent;
+    // A payment for journeys makes a pass; everything else (subscription events) works as before.
+    const result = event.type === 'payment.succeeded' ? await applyPassPayment(db, billing, event) : await applyDodoEvent(db, billing, event);
     // A 2xx tells Dodo not to retry. An event we cannot place is logged, not retried forever.
     res.status(200).json({ received: true, result });
   });

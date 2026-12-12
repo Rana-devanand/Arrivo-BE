@@ -39,7 +39,28 @@ const schema = z
     DODO_PRODUCT_PLUS_YEARLY: z.string().optional(),
     /** Arrivo Plus Family, $49 a year. Optional: without it the Family plan says "not open yet". */
     DODO_PRODUCT_FAMILY_YEARLY: z.string().optional(),
+    /**
+     * Journey passes: a JSON object of one-time Dodo product ids, for example
+     * {"everyday:1":"pdt_..","everyday:6":"pdt_..","everyday:12":"pdt_..","frequent:1":"pdt_..","frequent:6":"pdt_..","frequent:12":"pdt_..","single":"pdt_.."}.
+     * The product price is the price of ONE journey; the cart holds as many as the person buys.
+     */
+    DODO_PASS_PRODUCTS: z.string().optional(),
     MAIL_FROM: z.string().default('Arrivo <invites@tryarrivo.com>'),
+    /**
+     * WhatsApp Business Platform (Cloud API). Sending is on only when the token, the phone number id and the
+     * business number are all set. The webhook (opt-in and STOP) also needs the app secret and a verify token.
+     */
+    WHATSAPP_ACCESS_TOKEN: z.string().optional(),
+    WHATSAPP_PHONE_NUMBER_ID: z.string().optional(),
+    /** The WhatsApp number people message to join, with country code (wa.me links are built from it). */
+    WHATSAPP_BUSINESS_NUMBER: z.string().optional(),
+    WHATSAPP_APP_SECRET: z.string().optional(),
+    WHATSAPP_VERIFY_TOKEN: z.string().min(8).optional(),
+    /** Graph API version. Check the one your Meta app uses in the dashboard. */
+    WHATSAPP_API_VERSION: z.string().default('v23.0'),
+    /** Name of the approved template for journey updates (two variables: title, text). */
+    WHATSAPP_TEMPLATE_UPDATE: z.string().default('arrivo_update'),
+    WHATSAPP_TEMPLATE_LANG: z.string().default('en'),
   })
   .superRefine((v, ctx) => {
     if (v.DB_DRIVER === 'supabase') {

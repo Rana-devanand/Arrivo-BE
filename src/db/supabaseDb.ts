@@ -2,7 +2,14 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
 import { AppError } from '../lib/errors.js';
 import type {
+  JourneyPass,
   FamilyMember,
+  AdminDevice,
+  Meal,
+  MealAnswerKind,
+  PlaceAlertRecord,
+  MealCheckin,
+  NewPushReply,
   AdminNotificationRow,
   AdminUser,
   AuthUser,
@@ -124,6 +131,33 @@ const toContact = (r: Row): Contact => ({
   email: r.email ?? null,
   status: r.status,
   inviteCode: r.invite_code ?? null,
+  whatsappOptedIn: !!r.whatsapp_opted_in_at && !r.whatsapp_opted_out_at,
+  createdAt: r.created_at,
+});
+
+const toMealCheckin = (r: Row): MealCheckin => ({
+  id: r.id,
+  journeyId: r.journey_id,
+  ownerId: r.owner_id,
+  meal: r.meal,
+  localDay: typeof r.local_day === 'string' ? r.local_day.slice(0, 10) : String(r.local_day),
+  askedAt: r.asked_at,
+  answeredAt: r.answered_at ?? null,
+  answer: r.answer ?? null,
+  replyText: r.reply_text ?? null,
+  photoUrl: r.photo_url ?? null,
+});
+
+const toPass = (r: Row): JourneyPass => ({
+  id: r.id,
+  userId: r.user_id,
+  kind: r.kind,
+  months: r.months,
+  journeys: r.journeys,
+  amountCents: r.amount_cents,
+  paymentId: r.payment_id,
+  startsAt: r.starts_at,
+  expiresAt: r.expires_at,
   createdAt: r.created_at,
 });
 
@@ -158,6 +192,10 @@ const toJourney = (r: Row, contactIds: string[]): Journey => ({
   lastProgressAt: r.last_progress_at ?? null,
   staleAlertAt: r.stale_alert_at ?? null,
   sharingPaused: r.sharing_paused === true,
+  mealCheckins: r.meal_checkins === true,
+  passId: r.pass_id ?? null,
+  placeAlerts: r.place_alerts === true,
+  tzOffsetMinutes: r.tz_offset_minutes ?? null,
   contactIds,
 });
 
@@ -423,6 +461,46 @@ export class SupabaseDb implements Db {
     return rows.map((r) => r.contact_user_id as string);
   }
 
+  async optInWhatsApp(inviteCode: string, waId: string, nowIso: string): Promise<InviteInfo | null> {
+    const res = await this.sb
+      .from('contacts')
+      .update({ whatsapp_id: waId, whatsapp_opted_in_at: nowIso, whatsapp_opted_out_at: null, updated_at: nowIso })
+      .eq('invite_code', inviteCode)
+      .neq('status', 'removed')
+      .select('*')
+      .maybeSingle();
+    const row = check(res, 'whatsapp opt-in') as Row | null;
+    return row ? { contact: toContact(row), ownerId: row.owner_id, contactUserId: row.contact_user_id ?? null } : null;
+  }
+
+  async optOutWhatsApp(waId: string, nowIso: string): Promise<number> {
+    const rows = check(
+      await this.sb
+        .from('contacts')
+        .update({ whatsapp_opted_out_at: nowIso, updated_at: nowIso })
+        .eq('whatsapp_id', waId)
+        .is('whatsapp_opted_out_at', null)
+        .select('id'),
+      'whatsapp opt-out',
+    ) as Row[];
+    return rows.length;
+  }
+
+  async listWhatsAppRecipients(ownerId: string, contactIds?: string[]): Promise<{ contactId: string; name: string; waId: string }[]> {
+    if (contactIds && contactIds.length === 0) return [];
+    let q = this.sb
+      .from('contacts')
+      .select('id, name, whatsapp_id')
+      .eq('owner_id', ownerId)
+      .in('status', ['invited', 'accepted'])
+      .not('whatsapp_id', 'is', null)
+      .not('whatsapp_opted_in_at', 'is', null)
+      .is('whatsapp_opted_out_at', null);
+    if (contactIds) q = q.in('id', contactIds);
+    const rows = check(await q, 'read whatsapp contacts') as Row[];
+    return rows.map((r) => ({ contactId: r.id, name: r.name, waId: r.whatsapp_id }));
+  }
+
   async listRecentPlaces(ownerId: string, limit: number): Promise<RecentPlace[]> {
     const rows = check(
       await this.sb.from('recent_places').select('*').eq('owner_id', ownerId).order('last_used_at', { ascending: false }).limit(limit),
@@ -613,6 +691,9 @@ export class SupabaseDb implements Db {
         destination_address: input.destinationAddress,
         track_token: input.trackToken,
         update_interval_minutes: input.updateIntervalMinutes,
+        meal_checkins: input.mealCheckins,
+        place_alerts: input.placeAlerts,
+        tz_offset_minutes: input.tzOffsetMinutes,
         // The first update comes one interval after the start.
         last_progress_at: input.updateIntervalMinutes ? new Date().toISOString() : null,
       })
@@ -818,6 +899,149 @@ export class SupabaseDb implements Db {
         .upsert({ owner_id: ownerId, platform, push_token: pushToken, updated_at: new Date().toISOString() }, { onConflict: 'push_token' }),
       'save device',
     );
+  }
+
+  async claimMealCheckin(input: { journeyId: string; ownerId: string; meal: Meal; localDay: string; askedAt: string }): Promise<MealCheckin | null> {
+    // The unique (journey, meal, day) key lets only one of two simultaneous sweeps insert.
+    const rows = check(
+      await this.sb
+        .from('meal_checkins')
+        .upsert(
+          { journey_id: input.journeyId, owner_id: input.ownerId, meal: input.meal, local_day: input.localDay, asked_at: input.askedAt },
+          { onConflict: 'journey_id,meal,local_day', ignoreDuplicates: true },
+        )
+        .select('*'),
+      'claim meal check-in',
+    ) as Row[];
+    return rows[0] ? toMealCheckin(rows[0]) : null;
+  }
+
+  async findMealCheckin(journeyId: string, meal: Meal, localDay: string): Promise<MealCheckin | null> {
+    const row = check(
+      await this.sb.from('meal_checkins').select('*').eq('journey_id', journeyId).eq('meal', meal).eq('local_day', localDay).maybeSingle(),
+      'read meal check-in',
+    ) as Row | null;
+    return row ? toMealCheckin(row) : null;
+  }
+
+  async listPlaceAlerts(journeyId: string): Promise<PlaceAlertRecord[]> {
+    const rows = check(
+      await this.sb.from('journey_place_alerts').select('place_key,sent_at').eq('journey_id', journeyId).order('sent_at', { ascending: true }),
+      'read place alerts',
+    ) as Row[];
+    return rows.map((r) => ({ placeKey: r.place_key, sentAt: r.sent_at }));
+  }
+
+  async recordPlaceAlert(journeyId: string, placeKey: string, title: string, sentAt: string): Promise<boolean> {
+    const rows = check(
+      await this.sb
+        .from('journey_place_alerts')
+        .upsert({ journey_id: journeyId, place_key: placeKey, title, sent_at: sentAt }, { onConflict: 'journey_id,place_key', ignoreDuplicates: true })
+        .select('place_key'),
+      'save place alert',
+    ) as Row[];
+    return rows.length === 1;
+  }
+
+  async getMealCheckin(id: string): Promise<MealCheckin | null> {
+    const row = check(await this.sb.from('meal_checkins').select('*').eq('id', id).maybeSingle(), 'read meal check-in') as Row | null;
+    return row ? toMealCheckin(row) : null;
+  }
+
+  async recordMealAnswer(
+    id: string,
+    ownerId: string,
+    a: { answer: MealAnswerKind; replyText: string | null; photoUrl: string | null; answeredAt: string },
+  ): Promise<MealCheckin | null> {
+    const found = check(
+      await this.sb.from('meal_checkins').select('*').eq('id', id).eq('owner_id', ownerId).maybeSingle(),
+      'read meal check-in',
+    ) as Row | null;
+    if (!found) return null;
+    const updated = check(
+      await this.sb
+        .from('meal_checkins')
+        .update({
+          answer: a.answer,
+          answered_at: a.answeredAt,
+          reply_text: a.replyText ?? found.reply_text ?? null,
+          photo_url: a.photoUrl ?? found.photo_url ?? null,
+        })
+        .eq('id', id)
+        .eq('owner_id', ownerId)
+        .select('*')
+        .single(),
+      'save meal answer',
+    ) as Row;
+    return toMealCheckin(updated);
+  }
+
+  async savePushReply(ownerId: string, input: NewPushReply): Promise<void> {
+    check(
+      await this.sb.from('push_replies').upsert(
+        {
+          owner_id: ownerId,
+          client_id: input.clientId,
+          kind: input.kind,
+          reply_text: input.replyText,
+          notification_title: input.title,
+          answered_at: input.answeredAt,
+        },
+        { onConflict: 'owner_id,client_id', ignoreDuplicates: true },
+      ),
+      'save push reply',
+    );
+  }
+
+  async createJourneyPass(p: Omit<JourneyPass, 'id' | 'createdAt'>): Promise<{ pass: JourneyPass; created: boolean }> {
+    const ins = await this.sb
+      .from('journey_passes')
+      .insert({
+        user_id: p.userId,
+        kind: p.kind,
+        months: p.months,
+        journeys: p.journeys,
+        amount_cents: p.amountCents,
+        payment_id: p.paymentId,
+        starts_at: p.startsAt,
+        expires_at: p.expiresAt,
+      })
+      .select('*')
+      .single();
+    // payment_id is unique: the same payment arriving again finds the pass it already made.
+    if (ins.error?.code === '23505') {
+      const row = check(await this.sb.from('journey_passes').select('*').eq('payment_id', p.paymentId).single(), 'read journey pass') as Row;
+      return { pass: toPass(row), created: false };
+    }
+    return { pass: toPass(check(ins, 'create journey pass') as Row), created: true };
+  }
+
+  async listJourneyPasses(userId: string): Promise<JourneyPass[]> {
+    const res = await this.sb.from('journey_passes').select('*').eq('user_id', userId).order('created_at', { ascending: false });
+    return ((check(res, 'list journey passes') as Row[]) ?? []).map(toPass);
+  }
+
+  async setJourneyPass(journeyId: string, passId: string | null): Promise<void> {
+    check(await this.sb.from('journeys').update({ pass_id: passId }).eq('id', journeyId), 'set journey pass');
+  }
+
+  async countJourneysByPass(userId: string): Promise<Record<string, number>> {
+    const res = await this.sb.from('journeys').select('pass_id').eq('owner_id', userId).not('pass_id', 'is', null).neq('status', 'cancelled');
+    const out: Record<string, number> = {};
+    for (const r of (check(res, 'count journeys by pass') as Row[]) ?? []) out[r.pass_id] = (out[r.pass_id] ?? 0) + 1;
+    return out;
+  }
+
+  async countFreeJourneysSince(userId: string, sinceIso: string): Promise<number> {
+    const res = await this.sb
+      .from('journeys')
+      .select('id', { count: 'exact', head: true })
+      .eq('owner_id', userId)
+      .is('pass_id', null)
+      .neq('status', 'cancelled')
+      .gte('started_at', sinceIso);
+    if (res.error) throw new AppError(500, 'db_error', 'count free journeys failed', { reason: res.error.message });
+    return res.count ?? 0;
   }
 
   async getSubscription(userId: string): Promise<Subscription | null> {
@@ -1039,6 +1263,20 @@ export class SupabaseDb implements Db {
   async listPushTokens(ownerId: string): Promise<string[]> {
     const res = await this.sb.from('devices').select('push_token').eq('owner_id', ownerId);
     return (check(res, 'list devices') as Row[]).map((r) => r.push_token as string);
+  }
+
+  async listDevicesForAdmin(ownerId: string): Promise<AdminDevice[]> {
+    const res = await this.sb
+      .from('devices')
+      .select('id, platform, push_token, updated_at')
+      .eq('owner_id', ownerId)
+      .order('updated_at', { ascending: false });
+    return (check(res, 'list devices') as Row[]).map((r) => ({
+      id: r.id as string,
+      platform: r.platform as AdminDevice['platform'],
+      updatedAt: r.updated_at as string,
+      pushToken: r.push_token as string,
+    }));
   }
 
   async deletePushToken(pushToken: string, ownerId?: string): Promise<void> {
