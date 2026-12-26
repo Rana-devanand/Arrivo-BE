@@ -1,5 +1,6 @@
 import { createFromEnv } from './bootstrap.js';
 import { startOverdueJob } from './jobs/overdue.js';
+import { startSafetyTimerJob } from './jobs/safetyTimers.js';
 import { startSweepJob } from './jobs/sweep.js';
 
 // Long-running server (your PC, Docker, Render, Railway, a VPS). Vercel uses src/vercel.ts.
@@ -16,7 +17,10 @@ const stopJob = config.ENABLE_OVERDUE_JOB === 'true' ? startOverdueJob(db) : () 
 // Same switch: a server that runs its own timers also runs the 5-minute sweep.
 const stopSweep = config.ENABLE_OVERDUE_JOB === 'true' ? startSweepJob(db, places) : () => undefined;
 
+const stopTimers = startSafetyTimerJob(db);
+
 const shutdown = () => {
+  stopTimers();
   stopJob();
   stopSweep();
   server.close(() => process.exit(0));

@@ -7,15 +7,18 @@ import { cleanParam, getWhatsAppSender } from './whatsapp.js';
 /**
  * Writes an in-app notification and pushes it to the person's phones. A failure here
  * must never break the action that caused it (starting a journey, accepting an
- * invite...), so errors are only logged.
+ * invite...), so errors are only logged. True when it was saved, so the person will see it in the app.
  */
-export async function notifyUser(db: Db, userId: string, n: NewNotification): Promise<void> {
+export async function notifyUser(db: Db, userId: string, n: NewNotification): Promise<boolean> {
+  let saved = true;
   try {
     await db.createNotification(userId, n);
   } catch (e) {
+    saved = false;
     logError(`[notify] could not save a notification: ${errorText(e)}`);
   }
   await pushToUser(db, userId, n);
+  return saved;
 }
 
 async function pushToUser(db: Db, userId: string, n: NewNotification): Promise<void> {
@@ -42,18 +45,26 @@ async function pushToUser(db: Db, userId: string, n: NewNotification): Promise<v
   }
 }
 
-/** Tells everyone who follows this person (accepted contacts that have the app). */
+/**
+ * Tells everyone who follows this person (accepted contacts that have the app). Returns how many people it
+ * reached: in the app, or on WhatsApp when that is more (one person can get both, so they are not added up).
+ */
 export async function notifyFollowers(
   db: Db,
   ownerId: string,
   contactIds: string[] | undefined,
   n: NewNotification,
-): Promise<void> {
+): Promise<number> {
   try {
     const ids = await db.listContactUserIds(ownerId, contactIds);
-    await Promise.all([...ids.map((id) => notifyUser(db, id, n)), whatsappToContacts(db, ownerId, contactIds, n)]);
+    const [saved, whatsapp] = await Promise.all([
+      Promise.all(ids.map((id) => notifyUser(db, id, n))),
+      whatsappToContacts(db, ownerId, contactIds, n),
+    ]);
+    return Math.max(saved.filter(Boolean).length, whatsapp);
   } catch (e) {
     logError(`[notify] could not reach followers: ${errorText(e)}`);
+    return 0;
   }
 }
 
@@ -66,6 +77,8 @@ const WHATSAPP_TYPES = new Set<NotificationType>([
   'journey_progress',
   'location_stale',
   'sos',
+  'timer_expired',
+  'timer_safe',
 ]);
 
 /**
@@ -78,15 +91,15 @@ async function whatsappToContacts(
   ownerId: string,
   contactIds: string[] | undefined,
   n: NewNotification,
-): Promise<void> {
+): Promise<number> {
   const sender = getWhatsAppSender();
-  if (!sender || !WHATSAPP_TYPES.has(n.type)) return;
+  if (!sender || !WHATSAPP_TYPES.has(n.type)) return 0;
+  let sent = 0;
   try {
     const to = await db.listWhatsAppRecipients(ownerId, contactIds);
-    if (to.length === 0) return;
+    if (to.length === 0) return 0;
     const params = [cleanParam(n.title, 120), cleanParam(n.body, 300)];
     const codes = new Map<string, number>();
-    let sent = 0;
     await Promise.all(
       to.map(async (r) => {
         const res = await sender.sendTemplate(r.waId, sender.updateTemplate, sender.language, params);
@@ -99,6 +112,7 @@ async function whatsappToContacts(
   } catch (e) {
     logError(`[whatsapp] failed type=${n.type} reason=${errorText(e)}`);
   }
+  return sent;
 }
 
 const IST = 'Asia/Kolkata';

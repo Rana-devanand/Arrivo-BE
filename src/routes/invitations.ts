@@ -3,7 +3,7 @@ import rateLimit from 'express-rate-limit';
 
 import type { Db } from '../db/types.js';
 import { badRequest, conflict, gone, notFound } from '../lib/errors.js';
-import { isValidInviteCode, normalizeInviteCode } from '../lib/inviteCode.js';
+import { isCodeOnly, isValidInviteCode, normalizeInviteCode } from '../lib/inviteCode.js';
 import { requireAuth, userOf } from '../middleware/auth.js';
 import { notifyUser } from '../lib/notify.js';
 import type { InviteInfo } from '../types.js';
@@ -60,9 +60,10 @@ export function invitationRoutes(db: Db): Router {
     if (info.contact.status === status && info.contactUserId === user.id) {
       return void res.json({ status, inviterName: inviter }); // repeat is fine
     }
-    const updated = await db.answerInvite(info.contact.id, user.id, status);
-    if (!updated) throw notFound('Invitation not found');
     const me = (await db.getDisplayName(user.id)) || user.displayName || 'Someone';
+    // An invite made with only a code has no name until somebody uses it.
+    const updated = await db.answerInvite(info.contact.id, user.id, status, isCodeOnly(info.contact) ? me : undefined);
+    if (!updated) throw notFound('Invitation not found');
     await notifyUser(db, info.ownerId, {
       type: status === 'accepted' ? 'invite_accepted' : 'invite_declined',
       title: status === 'accepted' ? `${me} accepted your invitation` : `${me} declined your invitation`,

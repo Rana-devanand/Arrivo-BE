@@ -1,6 +1,7 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
 import { AppError } from '../lib/errors.js';
+import { phoneTaken } from '../lib/phone.js';
 import type {
   JourneyPass,
   FamilyMember,
@@ -33,6 +34,7 @@ import type {
   Profile,
   RecentPlace,
   SavedPlace,
+  SafetyTimer,
   SosEvent,
   WatchLink,
 } from '../types.js';
@@ -261,6 +263,8 @@ export class SupabaseDb implements Db {
     if (patch.avatarUrl !== undefined) update.avatar_url = patch.avatarUrl;
     if (patch.countryCode !== undefined) update.country_code = patch.countryCode;
     const res = await this.sb.from('profiles').update(update).eq('id', id).select('*').single();
+    // The unique index profiles_phone_uq: also right when two people save the same number at once.
+    if (res.error?.code === '23505') throw phoneTaken();
     return toProfile(check(res, 'update profile'));
   }
 
@@ -385,10 +389,14 @@ export class SupabaseDb implements Db {
     return rows.map((row) => ({ contact: toContact(row), ownerId: row.owner_id, contactUserId: null }));
   }
 
-  async answerInvite(contactId: string, userId: string, status: 'accepted' | 'declined'): Promise<Contact | null> {
+  async getAppUrl(): Promise<string | null> {
+    return check(await this.sb.rpc('app_share_url'), 'read app address') as string | null;
+  }
+
+  async answerInvite(contactId: string, userId: string, status: 'accepted' | 'declined', name?: string): Promise<Contact | null> {
     const res = await this.sb
       .from('contacts')
-      .update({ status, contact_user_id: userId, updated_at: new Date().toISOString() })
+      .update({ status, contact_user_id: userId, updated_at: new Date().toISOString(), ...(name ? { name } : {}) })
       .eq('id', contactId)
       .select('*')
       .maybeSingle();
@@ -865,8 +873,50 @@ export class SupabaseDb implements Db {
     return { id: r.id, journeyId: r.journey_id ?? null, createdAt: r.created_at };
   }
 
-  async setSafetyTimer(ownerId: string, endsAt: string): Promise<void> {
-    check(await this.sb.from('safety_timers').upsert({ owner_id: ownerId, ends_at: endsAt }), 'set safety timer');
+  async setSafetyTimer(t: Omit<SafetyTimer, 'alertedAt'>): Promise<void> {
+    check(
+      await this.sb.from('safety_timers').upsert({
+        owner_id: t.ownerId,
+        ends_at: t.endsAt,
+        created_at: new Date().toISOString(),
+        alerted_at: null,
+        lat: t.lat,
+        lng: t.lng,
+        located_at: t.locatedAt,
+      }),
+      'set safety timer',
+    );
+  }
+
+  private toTimer(r: Row): SafetyTimer {
+    return {
+      ownerId: r.owner_id,
+      endsAt: r.ends_at,
+      alertedAt: r.alerted_at ?? null,
+      lat: r.lat ?? null,
+      lng: r.lng ?? null,
+      locatedAt: r.located_at ?? null,
+    };
+  }
+
+  async listExpiredSafetyTimers(nowIso: string): Promise<SafetyTimer[]> {
+    const res = await this.sb.from('safety_timers').select('*').lte('ends_at', nowIso).is('alerted_at', null).order('ends_at').limit(200);
+    return (check(res, 'list expired safety timers') as Row[]).map((r) => this.toTimer(r));
+  }
+
+  async claimSafetyTimer(ownerId: string, endsAt: string, nowIso: string): Promise<boolean> {
+    const res = await this.sb
+      .from('safety_timers')
+      .update({ alerted_at: nowIso })
+      .eq('owner_id', ownerId)
+      .eq('ends_at', endsAt)
+      .is('alerted_at', null)
+      .select('owner_id');
+    return (check(res, 'claim safety timer') as Row[]).length === 1;
+  }
+
+  async releaseSafetyTimer(ownerId: string, endsAt: string): Promise<void> {
+    check(await this.sb.from('safety_timers').update({ alerted_at: null }).eq('owner_id', ownerId).eq('ends_at', endsAt), 'release safety timer');
   }
 
   async getCache(key: string, maxAgeMs: number): Promise<unknown | null> {
@@ -883,13 +933,16 @@ export class SupabaseDb implements Db {
     );
   }
 
-  async getSafetyTimer(ownerId: string): Promise<string | null> {
-    const res = await this.sb.from('safety_timers').select('ends_at').eq('owner_id', ownerId).maybeSingle();
-    return (check(res, 'read safety timer') as Row | null)?.ends_at ?? null;
+  async getSafetyTimer(ownerId: string): Promise<SafetyTimer | null> {
+    const res = await this.sb.from('safety_timers').select('*').eq('owner_id', ownerId).maybeSingle();
+    const row = check(res, 'read safety timer') as Row | null;
+    return row ? this.toTimer(row) : null;
   }
 
-  async clearSafetyTimer(ownerId: string): Promise<void> {
-    check(await this.sb.from('safety_timers').delete().eq('owner_id', ownerId), 'clear safety timer');
+  async clearSafetyTimer(ownerId: string): Promise<SafetyTimer | null> {
+    const res = await this.sb.from('safety_timers').delete().eq('owner_id', ownerId).select('*');
+    const row = (check(res, 'clear safety timer') as Row[])[0];
+    return row ? this.toTimer(row) : null;
   }
 
   async upsertDevice(ownerId: string, platform: 'ios' | 'android' | 'web', pushToken: string): Promise<void> {

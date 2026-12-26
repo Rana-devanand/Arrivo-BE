@@ -188,6 +188,10 @@ export type NotificationType =
   | 'location_stale'
   | 'attachment'
   | 'sos'
+  /** A safety timer ran out without "I'm safe": to the contacts, and to the person themself. */
+  | 'timer_expired'
+  /** The person said they are safe after their contacts were told. */
+  | 'timer_safe'
   /** The traveller is asked whether they have eaten (long trips). */
   | 'meal_checkin'
   /** The traveller answered a meal question: tells their contacts. */
@@ -384,6 +388,18 @@ export interface WatchLink {
   ownerId: string;
   expiresAt: string;
   revokedAt: string | null;
+}
+
+/** "Tell my contacts if I do not check in by then." One per person. */
+export interface SafetyTimer {
+  ownerId: string;
+  endsAt: string;
+  /** When the contacts were told. Null while it runs. */
+  alertedAt: string | null;
+  /** Where the person was when they started it. */
+  lat: number | null;
+  lng: number | null;
+  locatedAt: string | null;
 }
 
 export interface SosEvent {

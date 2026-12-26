@@ -32,10 +32,12 @@ import type {
   Profile,
   RecentPlace,
   SavedPlace,
+  SafetyTimer,
   SosEvent,
   WatchLink,
 } from '../types.js';
 import type { Db, JourneyPatch, ListJourneysOptions, ProfilePatch } from './types.js';
+import { phoneTaken } from '../lib/phone.js';
 
 const OPEN: JourneyStatus[] = ['active', 'overdue'];
 
@@ -58,7 +60,7 @@ export class MemoryDb implements Db {
   points = new Map<string, LocationPoint[]>();
   links = new Map<string, WatchLink>();
   sos: (SosEvent & { ownerId: string })[] = [];
-  timers = new Map<string, string>();
+  timers = new Map<string, SafetyTimer>();
   cache = new Map<string, { at: number; value: unknown }>();
   saved = new Map<string, SavedPlace & { ownerId: string }>();
   notifications: (AppNotification & { userId: string })[] = [];
@@ -110,6 +112,13 @@ export class MemoryDb implements Db {
   async updateProfile(id: string, patch: ProfilePatch): Promise<Profile> {
     const p = this.profiles.get(id);
     if (!p) throw new Error('profile missing');
+    const digits = (s: string | null) => s?.replace(/\D/g, '');
+    if (patch.phone) {
+      const wanted = digits(patch.phone);
+      for (const o of this.profiles.values()) {
+        if (o.id !== id && !o.deletionRequested && digits(o.phone) === wanted) throw phoneTaken();
+      }
+    }
     if (patch.displayName !== undefined) p.displayName = patch.displayName;
     if (patch.phone !== undefined) p.phone = patch.phone;
     if (patch.avatarUrl !== undefined) p.avatarUrl = patch.avatarUrl;
@@ -197,11 +206,18 @@ export class MemoryDb implements Db {
       .map((c) => ({ contact: strip(c) as Contact, ownerId: c.ownerId, contactUserId: null }));
   }
 
-  async answerInvite(contactId: string, userId: string, status: 'accepted' | 'declined'): Promise<Contact | null> {
+  /** Set by tests. */
+  appUrl: string | null = null;
+  async getAppUrl(): Promise<string | null> {
+    return this.appUrl;
+  }
+
+  async answerInvite(contactId: string, userId: string, status: 'accepted' | 'declined', name?: string): Promise<Contact | null> {
     const c = this.contacts.get(contactId);
     if (!c) return null;
     c.status = status;
     c.contactUserId = userId;
+    if (name) c.name = name;
     return strip(c) as Contact;
   }
 
@@ -555,8 +571,24 @@ export class MemoryDb implements Db {
     return { id: e.id, journeyId: e.journeyId, createdAt: e.createdAt };
   }
 
-  async setSafetyTimer(ownerId: string, endsAt: string): Promise<void> {
-    this.timers.set(ownerId, endsAt);
+  async setSafetyTimer(timer: Omit<SafetyTimer, 'alertedAt'>): Promise<void> {
+    this.timers.set(timer.ownerId, { ...timer, alertedAt: null });
+  }
+
+  async listExpiredSafetyTimers(nowIso: string): Promise<SafetyTimer[]> {
+    return [...this.timers.values()].filter((t) => !t.alertedAt && Date.parse(t.endsAt) <= Date.parse(nowIso)).map((t) => ({ ...t }));
+  }
+
+  async claimSafetyTimer(ownerId: string, endsAt: string, nowIso: string): Promise<boolean> {
+    const t = this.timers.get(ownerId);
+    if (!t || t.alertedAt || t.endsAt !== endsAt) return false;
+    t.alertedAt = nowIso;
+    return true;
+  }
+
+  async releaseSafetyTimer(ownerId: string, endsAt: string): Promise<void> {
+    const t = this.timers.get(ownerId);
+    if (t && t.endsAt === endsAt) t.alertedAt = null;
   }
 
   async getCache(key: string, maxAgeMs: number): Promise<unknown | null> {
@@ -614,12 +646,14 @@ export class MemoryDb implements Db {
     this.pushReplies.push({ ...input, ownerId, createdAt: new Date().toISOString() });
   }
 
-  async getSafetyTimer(ownerId: string): Promise<string | null> {
+  async getSafetyTimer(ownerId: string): Promise<SafetyTimer | null> {
     return this.timers.get(ownerId) ?? null;
   }
 
-  async clearSafetyTimer(ownerId: string): Promise<void> {
+  async clearSafetyTimer(ownerId: string): Promise<SafetyTimer | null> {
+    const t = this.timers.get(ownerId) ?? null;
     this.timers.delete(ownerId);
+    return t;
   }
 
   async upsertDevice(ownerId: string, platform: 'ios' | 'android' | 'web', pushToken: string): Promise<void> {

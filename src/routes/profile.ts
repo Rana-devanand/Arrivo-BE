@@ -5,6 +5,7 @@ import { isOpen } from '../domain/journeyRules.js';
 import type { Db } from '../db/types.js';
 import { badRequest } from '../lib/errors.js';
 import type { Cloudinary } from '../lib/cloudinary.js';
+import { normalizePhone } from '../lib/phone.js';
 import { requireAuth, userOf } from '../middleware/auth.js';
 import { parse } from '../middleware/errors.js';
 
@@ -45,7 +46,9 @@ export function profileRoutes(db: Db, photos: Cloudinary): Router {
   r.put('/me', async (req, res) => {
     const patch = parse(updateSchema, req.body);
     const user = userOf(req);
-    await db.upsertProfile(user);
+    const before = await db.upsertProfile(user);
+    // An old number without a country code may stay as it is while something else is edited.
+    if (patch.phone && patch.phone !== before.phone) patch.phone = normalizePhone(patch.phone);
     // Only this user's own Cloudinary image may be used as the photo.
     if (patch.avatarUrl && !photos.isOwnAvatar(patch.avatarUrl, user.id)) {
       throw badRequest('That photo address is not valid. Upload the photo from the app.');

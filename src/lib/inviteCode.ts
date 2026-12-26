@@ -16,3 +16,9 @@ export function normalizeInviteCode(input: string): string {
 }
 
 export const isValidInviteCode = (code: string) => code.length === 8;
+
+/** The name of a contact until somebody uses their code. */
+export const CODE_ONLY_NAME = 'Invited person';
+
+/** Made with just a code: the inviter gave no phone number or email. */
+export const isCodeOnly = (c: { phone: string | null; email: string | null }) => !c.phone && !c.email;

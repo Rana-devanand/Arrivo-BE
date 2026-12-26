@@ -30,6 +30,7 @@ import type {
   Profile,
   RecentPlace,
   SavedPlace,
+  SafetyTimer,
   SosEvent,
   WatchLink,
 } from '../types.js';
@@ -70,6 +71,7 @@ export interface Db {
   registerProfile(user: AuthUser): Promise<{ profile: Profile; created: boolean }>;
   /** The ids of everyone with the ADMIN role. */
   listAdminIds(): Promise<string[]>;
+  /** Throws 409 `phone_taken` when the number belongs to another account. */
   updateProfile(id: string, patch: ProfilePatch): Promise<Profile>;
   /** Everyone, newest first, with journey counts. Only the admin routes call this. */
   listUsersForAdmin(): Promise<AdminUser[]>;
@@ -91,8 +93,10 @@ export interface Db {
   getInviteByCode(code: string): Promise<InviteInfo | null>;
   /** Open invitations addressed to this email that nobody has answered yet. */
   listPendingInvitesByEmail(email: string, excludeOwnerId: string): Promise<InviteInfo[]>;
-  /** Links the invited person to the contact and sets accepted or declined. */
-  answerInvite(contactId: string, userId: string, status: 'accepted' | 'declined'): Promise<Contact | null>;
+  /** Links the invited person to the contact and sets accepted or declined. [name] replaces the contact's name. */
+  answerInvite(contactId: string, userId: string, status: 'accepted' | 'declined', name?: string): Promise<Contact | null>;
+  /** Where people get the app: the `arrivo_app_url` secret in Supabase Vault. Null when it is not set. */
+  getAppUrl(): Promise<string | null>;
   listFollowing(userId: string): Promise<FollowedJourney[]>;
   /** People whose trusted contact I am (they invited me and I accepted). */
   listTrustedBy(userId: string): Promise<{ ownerId: string; since: string }[]>;
@@ -158,9 +162,17 @@ export interface Db {
   getCache(key: string, maxAgeMs: number): Promise<unknown | null>;
   setCache(key: string, value: unknown): Promise<void>;
 
-  setSafetyTimer(ownerId: string, endsAt: string): Promise<void>;
-  getSafetyTimer(ownerId: string): Promise<string | null>;
-  clearSafetyTimer(ownerId: string): Promise<void>;
+  /** Starts it, in place of an earlier one. */
+  setSafetyTimer(timer: Omit<SafetyTimer, 'alertedAt'>): Promise<void>;
+  getSafetyTimer(ownerId: string): Promise<SafetyTimer | null>;
+  /** Removes it and returns what it was, so the caller knows whether the contacts had been told. */
+  clearSafetyTimer(ownerId: string): Promise<SafetyTimer | null>;
+  /** Timers that ran out and whose contacts were not told yet. */
+  listExpiredSafetyTimers(nowIso: string): Promise<SafetyTimer[]>;
+  /** Marks the contacts as told. False when it was stopped, restarted or claimed meanwhile. */
+  claimSafetyTimer(ownerId: string, endsAt: string, nowIso: string): Promise<boolean>;
+  /** Undoes a claim, when nobody could be told. */
+  releaseSafetyTimer(ownerId: string, endsAt: string): Promise<void>;
 
   upsertDevice(ownerId: string, platform: 'ios' | 'android' | 'web', pushToken: string): Promise<void>;
   /** Records that this meal was asked about today. Null when it already was (the question is sent once per meal per day). */

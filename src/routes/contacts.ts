@@ -4,7 +4,8 @@ import { z } from 'zod';
 import type { Db } from '../db/types.js';
 import { LIMITS, PLAN_NAMES, planOf } from '../domain/plans.js';
 import { AppError, badRequest, notFound } from '../lib/errors.js';
-import { newInviteCode } from '../lib/inviteCode.js';
+import { CODE_ONLY_NAME, isCodeOnly, newInviteCode } from '../lib/inviteCode.js';
+import { errorText, logError } from '../lib/log.js';
 import { getWhatsAppSender } from '../lib/whatsapp.js';
 import type { Mailer } from '../lib/mailer.js';
 import { requireAuth, userOf } from '../middleware/auth.js';
@@ -38,6 +39,23 @@ export function contactRoutes(db: Db, opts: { devRoutes: boolean; mailer: Mailer
     return opts.mailer.sendInvite({ to: c.email, inviterName, contactName: c.name, code: c.inviteCode });
   }
 
+  /** Throws when the plan has no room for another contact. */
+  async function checkRoom(userId: string, have: number): Promise<void> {
+    // Arrivo Free has room for one contact; Plus has more. People who already have more
+    // keep them, they just cannot add another.
+    const plan = await planOf(db, userId);
+    if (have >= LIMITS[plan].contacts) {
+      throw new AppError(
+        403,
+        'plan_limit',
+        plan === 'free'
+          ? `${PLAN_NAMES.free} lets you add ${LIMITS.free.contacts} contact. Upgrade to ${PLAN_NAMES.plus} to add more.`
+          : `You can have up to ${LIMITS.plus.contacts} contacts. Remove one to add another.`,
+        { plan, limit: LIMITS[plan].contacts },
+      );
+    }
+  }
+
   r.get('/contacts', async (req, res) => {
     res.json({ items: await db.listContacts(userOf(req).id) });
   });
@@ -56,20 +74,7 @@ export function contactRoutes(db: Db, opts: { devRoutes: boolean; mailer: Mailer
         throw badRequest('That is your own phone number. Invite someone else.');
       }
     }
-    // Arrivo Free has room for one contact; Plus has more. People who already have more
-    // keep them, they just cannot add another.
-    const plan = await planOf(db, me.id);
-    const have = (await db.listContacts(me.id)).length;
-    if (have >= LIMITS[plan].contacts) {
-      throw new AppError(
-        403,
-        'plan_limit',
-        plan === 'free'
-          ? `${PLAN_NAMES.free} lets you add ${LIMITS.free.contacts} contact. Upgrade to ${PLAN_NAMES.plus} to add more.`
-          : `You can have up to ${LIMITS.plus.contacts} contacts. Remove one to add another.`,
-        { plan, limit: LIMITS[plan].contacts },
-      );
-    }
+    await checkRoom(me.id, (await db.listContacts(me.id)).length);
     const contact = await db.createContact(userOf(req).id, {
       name: body.name,
       phone: body.phone ?? null,
@@ -78,6 +83,39 @@ export function contactRoutes(db: Db, opts: { devRoutes: boolean; mailer: Mailer
     });
     const emailSent = contact.email ? await sendInvite(userOf(req), contact) : false;
     res.status(201).json({ ...contact, emailSent });
+  });
+
+  /**
+   * An invite code to share by hand: no name, phone or email needed. A code nobody has used yet is given again, so
+   * opening the invite screen twice does not fill the list. `another` makes one more, for a second person.
+   */
+  r.post('/contacts/invite', async (req, res) => {
+    const { another } = parse(z.object({ another: z.boolean().default(false) }), req.body ?? {});
+    const userId = userOf(req).id;
+    const contacts = await db.listContacts(userId);
+    const unused = contacts
+      .filter((c) => c.status === 'invited' && c.inviteCode && isCodeOnly(c))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+    if (unused && !another) return void res.json(unused);
+    await checkRoom(userId, contacts.length);
+    const contact = await db.createContact(userId, { name: CODE_ONLY_NAME, phone: null, email: null, inviteCode: newInviteCode() });
+    res.status(201).json(contact);
+  });
+
+  /**
+   * Where people get Arrivo, for the text that is shared with a code. It is a secret in Supabase Vault, read on every
+   * call, so changing it needs no new app and no redeploy. Null when it is not set or is not a web address.
+   */
+  r.get('/app-link', async (_req, res) => {
+    let url: string | null = null;
+    try {
+      url = (await db.getAppUrl())?.trim() || null;
+      if (url && !/^https?:$/.test(new URL(url).protocol)) throw new Error('not a web address');
+    } catch (e) {
+      url = null;
+      logError(`[app-link] arrivo_app_url could not be used: ${errorText(e)}`);
+    }
+    res.json({ url });
   });
 
   /** Remove a contact. They immediately lose access to any journey in progress. */

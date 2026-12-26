@@ -7,7 +7,7 @@ import { MemoryDb } from '../src/db/memoryDb.js';
 import { noPlaces, type AreaInfo } from '../src/lib/places.js';
 import { describePlace } from '../src/lib/progress.js';
 import { noRouting } from '../src/lib/routing.js';
-import { setPushSender } from '../src/lib/push.js';
+import { setPushSender, type PushMessage } from '../src/lib/push.js';
 
 const cfg = {
   CORS_ORIGINS: '',
@@ -78,6 +78,32 @@ describe('auth', () => {
 
     const bad = await api.put('/v1/me').set(A).send({ phone: 'abc' });
     expect(bad.status).toBe(400);
+  });
+
+  it('lets one phone number belong to one account only', async () => {
+    const mine = await api.put('/v1/me').set(A).send({ phone: '+91 98765 43210' });
+    expect(mine.body.phone).toBe('+919876543210');
+    // Saving your own number again is fine.
+    expect((await api.put('/v1/me').set(A).send({ phone: '+919876543210', displayName: 'Al' })).status).toBe(200);
+
+    for (const same of ['+91 98765-43210', '0091 98765 43210']) {
+      const res = await api.put('/v1/me').set(B).send({ phone: same, displayName: 'Changed' });
+      expect(res.status).toBe(409);
+      expect(res.body.error.code).toBe('phone_taken');
+    }
+    const bob = (await api.get('/v1/me').set(B)).body;
+    expect(bob.phone).toBeNull();
+    expect(bob.displayName).toBe('bob'); // nothing of a refused change is saved
+
+    // The same digits in another country are another number; without a country it is unclear.
+    expect((await api.put('/v1/me').set(B).send({ phone: '+1 9876543210' })).status).toBe(200);
+    const unclear = await api.put('/v1/me').set(B).send({ phone: '9876543210' });
+    expect(unclear.status).toBe(400);
+    expect(unclear.body.error.message).toMatch(/country code/);
+
+    // Free again once its owner removes it.
+    await api.put('/v1/me').set(A).send({ phone: null });
+    expect((await api.put('/v1/me').set(B).send({ phone: '+919876543210' })).status).toBe(200);
   });
 });
 
@@ -304,6 +330,60 @@ describe('invitations', () => {
   });
 });
 
+describe('invite with only a code', () => {
+  const make = (body: object = {}, headers = A) => api.post('/v1/contacts/invite').set(headers).send(body);
+
+  it('gives the same unused code again, and another one when asked', async () => {
+    const first = await make();
+    expect(first.status).toBe(201);
+    expect(first.body.inviteCode).toMatch(/^[A-Z2-9]{8}$/);
+    const again = await make();
+    expect(again.status).toBe(200);
+    expect(again.body.inviteCode).toBe(first.body.inviteCode);
+    const other = await make({ another: true });
+    expect(other.status).toBe(201);
+    expect(other.body.inviteCode).not.toBe(first.body.inviteCode);
+    // Never someone else's code.
+    expect((await make({}, B)).body.id).not.toBe(first.body.id);
+  });
+
+  it('takes the name of the person who uses it, and the next invite has a new code', async () => {
+    const { inviteCode } = (await make()).body;
+    await api.put('/v1/me').set(B).send({ displayName: 'Bob Ray' });
+    expect((await api.post(`/v1/invitations/${inviteCode}/accept`).set(B)).status).toBe(200);
+    const list = (await api.get('/v1/contacts').set(A)).body.items;
+    expect(list).toMatchObject([{ name: 'Bob Ray', status: 'accepted' }]);
+    expect((await make()).body.inviteCode).not.toBe(inviteCode);
+  });
+
+  it('keeps the name the inviter typed for an invite with a phone number', async () => {
+    const c = (await api.post('/v1/contacts').set(A).send({ name: 'My brother', phone: '+1 202 555 0177' })).body;
+    await api.post(`/v1/invitations/${c.inviteCode}/accept`).set(B);
+    expect((await api.get('/v1/contacts').set(A)).body.items[0].name).toBe('My brother');
+  });
+
+  it('Free has room for one: the same code is still given, another is refused', async () => {
+    const free = { Authorization: 'Bearer dev:freya' };
+    const first = await make({}, free);
+    expect((await make({}, free)).body.id).toBe(first.body.id);
+    const more = await make({ another: true }, free);
+    expect(more.status).toBe(403);
+    expect(more.body.error.code).toBe('plan_limit');
+  });
+
+  it('app link comes from the secret, and changes with it', async () => {
+    const link = async () => (await api.get('/v1/app-link').set(A)).body.url;
+    expect(await link()).toBeNull();
+    db.appUrl = 'https://one.test/app ';
+    expect(await link()).toBe('https://one.test/app');
+    db.appUrl = 'https://two.test';
+    expect(await link()).toBe('https://two.test');
+    db.appUrl = 'javascript:alert(1)';
+    expect(await link()).toBeNull();
+    expect((await api.get('/v1/app-link')).status).toBe(401);
+  });
+});
+
 describe('watch link', () => {
   it('shows a limited public view, and after arrival says so without any location', async () => {
     await api.put('/v1/me').set(A).send({ displayName: 'Alice Doe' });
@@ -364,6 +444,8 @@ describe('watch link', () => {
 
 describe('safety', () => {
   it('runs a safety timer', async () => {
+    expect((await api.post('/v1/safety/timer').set(A).send({ minutes: 30 })).status).toBe(409); // nobody to tell
+    await acceptedContact();
     expect((await api.get('/v1/safety/timer').set(A)).body.endsAt).toBeNull();
     expect((await api.post('/v1/safety/timer').set(A).send({ minutes: 2 })).status).toBe(400);
     const set = await api.post('/v1/safety/timer').set(A).send({ minutes: 30 });
@@ -373,13 +455,70 @@ describe('safety', () => {
     expect((await api.get('/v1/safety/timer').set(A)).body.endsAt).toBeNull();
   });
 
-  it('records an SOS and says delivery is pending', async () => {
-    await acceptedContact();
-    const res = await api.post('/v1/safety/sos').set(A).send({ lat: 18.5, lng: 73.8 });
-    expect(res.status).toBe(201);
-    expect(res.body.contactsToAlert).toBe(1);
-    expect(res.body.delivery).toBe('pending');
-    expect((await api.post('/v1/safety/sos').set(A).send({ journeyId: 'someone-elses' })).status).toBe(404);
+  describe('SOS', () => {
+    async function bobIsContact() {
+      const c = (await api.post('/v1/contacts').set(A).send({ name: 'Bob', phone: '+1 202 555 0143' })).body;
+      expect((await api.post(`/v1/invitations/${c.inviteCode}/accept`).set(B)).status).toBe(200);
+    }
+    const bobsAlerts = async () =>
+      (await api.get('/v1/notifications').set(B)).body.items.filter((n: { type: string }) => n.type === 'sos');
+
+    it('reaches the contact with the place and the number to call', async () => {
+      await bobIsContact();
+      await api.put('/v1/me').set(A).send({ phone: '+919876543210' });
+      const locatedAt = new Date().toISOString();
+      const res = await api.post('/v1/safety/sos').set(A).send({ lat: 18.5, lng: 73.8, locatedAt });
+      expect(res.status).toBe(201);
+      expect(res.body).toMatchObject({ contactsToAlert: 1, reached: 1, delivery: 'sent' });
+      const [alert] = await bobsAlerts();
+      expect(alert.data).toMatchObject({
+        sosId: res.body.id,
+        lat: 18.5,
+        lng: 73.8,
+        caller: { name: 'alice', phone: '+919876543210', locatedAt },
+      });
+    });
+
+    it('still goes out without a place, with a journey that is gone, and when it cannot be recorded', async () => {
+      await bobIsContact();
+      expect((await api.post('/v1/safety/sos').set(A).send({})).body.reached).toBe(1);
+      const gone = await api.post('/v1/safety/sos').set(A).send({ journeyId: 'someone-elses' });
+      expect(gone.body).toMatchObject({ reached: 1, journeyId: null });
+      db.createSos = async () => Promise.reject(new Error('down'));
+      expect((await api.post('/v1/safety/sos').set(A).send({})).body.reached).toBe(1);
+      expect(await bobsAlerts()).toHaveLength(3);
+    });
+
+    it('never says sent when nobody was alerted', async () => {
+      const none = await api.post('/v1/safety/sos').set(A).send({});
+      expect(none.body).toMatchObject({ reached: 0, delivery: 'no_contacts' });
+      await bobIsContact();
+      db.createNotification = async () => Promise.reject(new Error('down'));
+      const failed = await api.post('/v1/safety/sos').set(A).send({});
+      expect(failed.status).toBe(503);
+      expect(failed.body.error.code).toBe('sos_not_delivered');
+    });
+
+    it('keeps the place and the phone number out of the push', async () => {
+      await bobIsContact();
+      await api.put('/v1/me').set(A).send({ phone: '+919876543210' });
+      await api.post('/v1/devices').set(B).send({ platform: 'android', pushToken: 'bob-phone-token-1' });
+      const sent: PushMessage[] = [];
+      setPushSender({
+        send: async (_t, m) => {
+          sent.push(m);
+          return [];
+        },
+      });
+      try {
+        await api.post('/v1/safety/sos').set(A).send({ lat: 18.5, lng: 73.8 });
+      } finally {
+        setPushSender(null);
+      }
+      expect(sent).toHaveLength(1);
+      expect(JSON.stringify(sent)).not.toMatch(/9876543210|18\.5|73\.8/);
+      expect(sent[0]?.data).toMatchObject({ type: 'sos', sosId: expect.any(String) });
+    });
   });
 });
 

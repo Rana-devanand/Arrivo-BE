@@ -106,6 +106,7 @@ Run them in order with `supabase db push` (from `backend/`):
 - `20261021000004_route_and_plate.sql`: train and metro modes; planned route, origin and number plate photo on journeys.
 - `20261108000014_journey_destination_details.sql`: `destination_image_url` and `destination_address` on journeys (the picture for "Repeat a trip", and the address the destination information language is read from).
 - `20261107000013_api_cache.sql`: `api_cache`, the shared lookup cache for destination information and nearby services. Server-only (row level security on, no policies). Keys are places, never people.
+- `20261226000023_code_invites.sql`: contacts may have only an invite code, and `app_share_url()` reads the Vault secret `arrivo_app_url`. Run it before deploying the backend that serves `/contacts/invite`.
 - `20261109000015_coupons.sql`: `coupons`, the discount offers admins make (code, percentage, start and end, the Dodo discount id). Server-only (row level security on, no policies). Run it by hand in the Supabase SQL editor, and before deploying the backend that serves `/admin/coupons` and `/billing/offers`.
 
 ## Environment
@@ -164,6 +165,7 @@ All routes are under `/v1` and need `Authorization: Bearer <token>`, except
 | POST | `/admin/coupons/:id/end` | ADMIN only: end an offer now (deletes the Dodo discount first; safe to repeat) |
 | GET | `/billing/offers` | the offers valid right now (`code`, `title`, `percentOff`, `endsAt` only), never cached. For the website and, later, the app |
 | POST | `/billing/checkout-session` | website only, the caller's own account: `{plan, coupon?}`. A `coupon` must be a live offer (400 otherwise) |
+| POST | `/internal/safety-timers` | scheduler only: tells the contacts of people whose safety timer ran out. Vercel: call it every minute (see migration `20261227000024_safety_timer_alerts.sql`). A long-running server does it itself every 30 seconds |
 | POST | `/internal/sweep` | scheduler only (`Authorization: Bearer CRON_SECRET`): overdue, due progress updates, "location stopped" alerts. Supabase `pg_cron` calls it every 5 min (see migration `20261102000011_sweep.sql`) |
 | POST | `/track/:token/sharing` | the phone's service says sharing is paused or resumed `{ paused }` |
 | GET | `/admin/notifications?limit=` | ADMIN only: newest saved notifications (default 300, max 1000) with recipient, traveller, message and place name. Never coordinates |
@@ -175,6 +177,8 @@ All routes are under `/v1` and need `Authorization: Bearer <token>`, except
 | GET / POST | `/contacts` | list / invite a contact (phone or email). Returns an 8-character `inviteCode` |
 | DELETE | `/contacts/:id` | remove a contact (loses access immediately) |
 | POST | `/contacts/:id/resend` | the invite code again, to share once more |
+| POST | `/contacts/invite` `{another?}` | an invite code to share, without a name, phone or email. An unused code is given again unless `another` is true |
+| GET | `/app-link` | where people get the app: the Supabase Vault secret `arrivo_app_url`, read on every call, so a change needs no redeploy. `null` when not set |
 | GET | `/invitations/pending` | invitations sent to the email you signed in with (verified emails only), so no code is needed |
 | GET | `/invitations/:code` | the invited person previews who invited them |
 | POST | `/invitations/:code/accept`, `/decline` | the invited person answers; accepting links their account |
@@ -201,8 +205,8 @@ All routes are under `/v1` and need `Authorization: Bearer <token>`, except
 | POST | `/journeys/:id/location` | upload up to 100 location points |
 | POST / DELETE | `/journeys/:id/watch-link` | create / revoke a watch link |
 | GET | `/watch/:token` | public, read-only data for the website's watch page (`/watch#<secret>`): status, `sharingPaused`, destination, route and last location while the journey runs. After it ends the link stays open for 2 hours and shows only the outcome, never a location |
-| GET / POST / DELETE | `/safety/timer` | safety timer ("I am safe" cancels) |
-| POST | `/safety/sos` | record an SOS |
+| GET / POST / DELETE | `/safety/timer` | safety timer: `{minutes, lat?, lng?, locatedAt?}` starts it (409 without an accepted contact). When it runs out the contacts are told (`timer_expired`); DELETE is "I'm safe" and, if they were already told, tells them that too (`timer_safe`) |
+| POST | `/safety/sos` | SOS: `{journeyId?, lat?, lng?, locatedAt?}`. Alerts every accepted contact (app, push, WhatsApp when set up). The alert in their app holds the place and the sender's name and phone number; the push never does. Returns `reached` (people really alerted) and `delivery` (`sent` or `no_contacts`); 503 `sos_not_delivered` when nobody could be alerted |
 | GET | `/destination/info?lat&lng&name[&city][&region][&country]` | what to read about a destination (FR-DST-01): summary, history, facts, up to 12 sights within 10 km, and `local` (the article in the language of the state or country, from `region` and `country`, see `domain/localLanguage.ts`) when there is one. Wikipedia, Wikidata and Commons need no key. Cached 30 days in `api_cache`; 404 when nothing is written, 502 when every search failed (never "nothing written" by mistake) |
 | GET | `/destination/place?title` | one sight: description, image, coordinates (cached) |
 | GET | `/destination/photos?lat&lng[&radius]` | freely licensed Commons photos near a point, each with credit and licence (cached). A separate call because Commons is the slowest part |

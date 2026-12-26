@@ -3,6 +3,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { Router, type Request } from 'express';
 
 import type { Db } from '../db/types.js';
+import { alertExpiredTimers } from '../jobs/safetyTimers.js';
 import { sweep } from '../jobs/sweep.js';
 import { notFound, unauthorized } from '../lib/errors.js';
 import type { PlacesProvider } from '../lib/places.js';
@@ -27,7 +28,13 @@ export function internalRoutes(db: Db, cronSecret: string | undefined, places: P
     res.json({ markedOverdue: await db.markOverdue(new Date().toISOString()) });
   });
 
-  /** Every 5 minutes: overdue, "location stopped" alerts and due progress updates (FR-TRK-22). */
+  /** Every minute: contacts of people whose safety timer ran out. */
+  r.all('/internal/safety-timers', async (req, res) => {
+    authorize(req);
+    res.json({ alerted: await alertExpiredTimers(db) });
+  });
+
+  /** Every 5 minutes: safety timers, overdue, "location stopped" alerts and due progress updates (FR-TRK-22). */
   r.all('/internal/sweep', async (req, res) => {
     authorize(req);
     res.json(await sweep(db, places));

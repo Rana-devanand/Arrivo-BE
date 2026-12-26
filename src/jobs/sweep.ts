@@ -1,4 +1,5 @@
 import type { Db } from '../db/types.js';
+import { alertExpiredTimers } from './safetyTimers.js';
 import { errorText, logError, logInfo } from '../lib/log.js';
 import { clock, notifyFollowers, notifyUser } from '../lib/notify.js';
 import type { PlacesProvider } from '../lib/places.js';
@@ -21,6 +22,7 @@ export interface SweepResult {
  * The scheduled check, every 5 minutes (Supabase pg_cron calls /v1/internal/sweep;
  * a long-running server runs it on a timer). It works when the phone has gone quiet,
  * which upload-triggered logic cannot:
+ *  0. tells the contacts of people whose safety timer ran out;
  *  1. marks journeys past arrival + grace as overdue;
  *  2. when no location arrived for 10 minutes, tells the traveller and their contacts
  *     honestly, once per quiet spell, with the last place by name (never coordinates);
@@ -29,6 +31,8 @@ export interface SweepResult {
  */
 export async function sweep(db: Db, places: PlacesProvider, nowMs = Date.now()): Promise<SweepResult> {
   const nowIso = new Date(nowMs).toISOString();
+  // First, and on its own: nothing below may stop it.
+  await alertExpiredTimers(db, nowMs).catch((e: unknown) => logError(`[sweep] safety timers failed: ${errorText(e)}`));
   const overdue = await db.markOverdue(nowIso);
   const journeys = await db.listOpenJourneysForSweep();
   let staleAlerts = 0;

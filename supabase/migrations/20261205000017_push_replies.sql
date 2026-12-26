@@ -19,5 +19,6 @@ create index if not exists push_replies_owner_created_idx on public.push_replies
 
 alter table public.push_replies enable row level security;
 
+drop policy if exists push_replies_own on public.push_replies;
 create policy push_replies_own on public.push_replies for all
   using (owner_id = auth.uid()) with check (owner_id = auth.uid());

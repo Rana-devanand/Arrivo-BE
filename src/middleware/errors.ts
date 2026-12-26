@@ -20,6 +20,13 @@ export const notFoundHandler: RequestHandler = (_req, res) => {
 };
 
 export const errorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
+  if (err instanceof AppError && err.code === 'db_error') {
+    // The reason is for whoever runs the server (often a migration that was not run), not for the person in the app.
+    const d = (err.details ?? {}) as { code?: string; reason?: string };
+    console.error('[db]', err.message, d.code ?? '', d.reason ?? '');
+    res.status(err.status).json({ error: { code: err.code, message: 'Something went wrong on our side. Please try again later.' } });
+    return;
+  }
   if (err instanceof AppError) {
     res.status(err.status).json({ error: { code: err.code, message: err.message, details: err.details } });
     return;
