@@ -1,3 +1,4 @@
+import type { Companion } from '../domain/companion.js';
 import type {
   FamilyMember,
   AdminDevice,
@@ -150,6 +151,9 @@ export interface Db {
   claimProgressUpdate(journeyId: string, previous: string | null, nowIso: string): Promise<boolean>;
 
   addLocationPoints(journeyId: string, points: LocationPoint[]): Promise<void>;
+  companion(id: string): Promise<Companion>;
+  saveCompanion(id: string, state: Companion): Promise<boolean>;
+  recentFixes(id: string, since: string): Promise<LocationPoint[]>;
   getLastLocation(journeyId: string): Promise<LocationPoint | null>;
 
   createWatchLink(link: Omit<WatchLink, 'revokedAt'>): Promise<WatchLink>;
@@ -199,7 +203,7 @@ export interface Db {
   createJourneyPass(p: Omit<JourneyPass, 'id' | 'createdAt'>): Promise<{ pass: JourneyPass; created: boolean }>;
   /** Every pass this person bought, newest first. */
   listJourneyPasses(userId: string): Promise<JourneyPass[]>;
-  /** Remembers which pass a journey was paid from (null: the free journeys of the month). */
+  /** Remembers which pass a journey was paid from (null: the free allowance or unlimited access). */
   setJourneyPass(journeyId: string, passId: string | null): Promise<void>;
   /** Journeys started on each pass, not counting cancelled ones, by pass id. */
   countJourneysByPass(userId: string): Promise<Record<string, number>>;

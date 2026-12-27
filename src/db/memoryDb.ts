@@ -1,3 +1,4 @@
+import type { Companion } from '../domain/companion.js';
 import { randomUUID } from 'node:crypto';
 
 import type {
@@ -318,7 +319,8 @@ export class MemoryDb implements Db {
   }
 
   async listRecentPlaces(ownerId: string, limit: number): Promise<RecentPlace[]> {
-    return [...this.recents.values()]
+    // Most recent insertion wins ties at millisecond precision.
+    return [...this.recents.values()].reverse()
       .filter((p) => p.ownerId === ownerId)
       .sort((a, b) => b.lastUsedAt.localeCompare(a.lastUsedAt))
       .slice(0, limit)
@@ -334,6 +336,8 @@ export class MemoryDb implements Db {
     const now = new Date().toISOString();
     if (same) {
       same.useCount += 1;
+      this.recents.delete(same.id);
+      this.recents.set(same.id,same);
       same.lastUsedAt = now;
       same.name = p.name;
       same.address = p.address;
@@ -544,6 +548,16 @@ export class MemoryDb implements Db {
     this.points.set(journeyId, list);
   }
 
+  private companions = new Map<string, Companion>();
+  async companion(id: string) { return { ...(this.companions.get(id) ?? {version: 0}) }; }
+  async saveCompanion(id: string, state: Companion) {
+    if ((this.companions.get(id)?.version ?? 0) !== state.version) return false;
+    this.companions.set(id,{...state, version: state.version + 1});
+    return true;
+  }
+  async recentFixes(id: string, since: string) {
+    return (this.points.get(id) ?? []).filter(p => p.recordedAt >= since).sort((a,b) => b.recordedAt.localeCompare(a.recordedAt));
+  }
   async getLastLocation(journeyId: string): Promise<LocationPoint | null> {
     const list = this.points.get(journeyId) ?? [];
     return [...list].sort((a, b) => b.recordedAt.localeCompare(a.recordedAt))[0] ?? null;

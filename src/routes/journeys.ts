@@ -137,12 +137,12 @@ export function journeyRoutes(db: Db, opts: { watchBaseUrl: string; photos: Clou
     const existing = await db.getOpenJourney(user.id);
     if (existing) throw conflict('You already have a journey in progress', { journeyId: existing.id });
 
-    // Journeys come from the free ones of the month or from a pass (FR-BIL-13). Checked before anything is created.
+    // Journeys come from the initial free allowance or from a pass (FR-BIL-13). Checked before anything is created.
     const allowance = await journeyAllowance(db, user.id);
     const credit = allowance.unlimited ? { passId: null } : chooseCredit(allowance.quota);
     if (!credit) {
       throw new AppError(402, 'journey_quota', 'You have used all your journeys. Get a journey pass to start more.', {
-        freeJourneysPerMonth: allowance.quota.freeLimit,
+        freeLimit: allowance.quota.freeLimit,
       });
     }
 

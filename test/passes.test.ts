@@ -1,11 +1,12 @@
 import { createHmac } from 'node:crypto';
 
 import request from 'supertest';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { cartOf, journeyAllowance, readShopToken, signShopToken } from '../src/lib/passes.js';
 import { createApp } from '../src/app.js';
 import { MemoryDb } from '../src/db/memoryDb.js';
-import { PASS_GROUPS, UNIT_CENTS, addMonths, buildQuota, chooseCredit, isValidPack, packPriceCents } from '../src/domain/passes.js';
+import { PASS_GROUPS, addMonths, buildQuota, chooseCredit, isValidPack, packPriceCents } from '../src/domain/passes.js';
 import type { BillingConfig } from '../src/lib/dodo.js';
 import { noCloudinary } from '../src/lib/cloudinary.js';
 import { noPlaces } from '../src/lib/places.js';
@@ -23,7 +24,7 @@ const billing: BillingConfig = {
   mode: 'test',
   webhookSecret: SECRET,
   products: { monthly: 'p1', sixMonths: 'p2', yearly: 'p3' },
-  passProducts: { 'everyday:1': 'pdt_e1', 'everyday:6': 'pdt_e6', 'everyday:12': 'pdt_e12', 'frequent:12': 'pdt_f12', single: 'pdt_one' },
+  passProducts: { 'everyday:1': 'pdt_e1', 'everyday:6:5': 'pdt_e6', 'everyday:12:10': 'pdt_e12', 'frequent:12': 'pdt_f12', single: 'pdt_one' },
   siteUrl: 'https://arrivo.test',
 };
 
@@ -62,9 +63,9 @@ const paid = (userId: string, o: { id?: string; product?: string; quantity?: num
   timestamp: new Date().toISOString(),
   data: {
     payment_id: o.id ?? 'pay_1',
-    total_amount: 400,
+    total_amount: 1500,
     metadata: { user_id: userId, kind: 'pass' },
-    product_cart: [{ product_id: o.product ?? 'pdt_e12', quantity: o.quantity ?? 10 }],
+    product_cart: [{ product_id: o.product ?? 'pdt_e12', quantity: o.quantity ?? 1 }],
     customer: { email: 'alice@example.test' },
   },
 });
@@ -84,13 +85,23 @@ const pass = (o: Partial<JourneyPass> = {}): JourneyPass => ({
 });
 
 describe('journey pass rules (FR-BIL-13)', () => {
-  it('prices a pack from the unit price and only sells the listed sizes', () => {
-    expect(packPriceCents({ group: 'everyday', months: 12, journeys: 10 })).toBe(UNIT_CENTS.everyday[12] * 10);
+  it('prices a pack by size and validity and only sells the listed sizes', () => {
+    expect(packPriceCents({ group: 'everyday', months: 12, journeys: 10 })).toBe(1500);
     expect(PASS_GROUPS.frequent.journeys).toContain(100);
     expect(isValidPack({ group: 'everyday', months: 6, journeys: 20 })).toBe(true);
     expect(isValidPack({ group: 'everyday', months: 6, journeys: 7 })).toBe(false);
     expect(isValidPack({ group: 'everyday', months: 3, journeys: 5 })).toBe(false);
     expect(isValidPack({ group: 'vip', months: 6, journeys: 5 })).toBe(false);
+  });
+
+  it('quotes each full pack and charges one product per purchase', async () => {
+    const { body } = await api.get('/v1/billing/packs');
+    expect(body.groups.map((group: any) => group.periods.map((p: any) => p.prices.map((x: any) => x.priceCents)))).toEqual([
+      [[900, 1900, 2900], [700, 1700, 2700], [500, 1500, 2500]],
+      [[4900, 7900, 12900], [4500, 7300, 12000], [4100, 6900, 11000]],
+    ]);
+    expect(body.family).toMatchObject({ members: 2, months: 12, priceCents: 14900 });
+    expect(cartOf(billing, {kind: 'pack', group: 'everyday', months: 12, journeys: 10})).toEqual({ productId: 'pdt_e12', quantity: 1 });
   });
 
   it('adds months without spilling into the next one', () => {
@@ -111,13 +122,15 @@ describe('journey pass rules (FR-BIL-13)', () => {
 });
 
 describe('starting journeys with a quota', () => {
-  it('lets a free user start 2 journeys a month, then asks for a pass (402)', async () => {
+  it('lets a free user start 2 free journeys, then asks for a pass (402)', async () => {
     const c = await contactFor(A);
     await request(createApp(db, cfg)).post(`/v1/invitations/${c.inviteCode}/accept`).set(B);
     expect((await startAndFinish(A, c.id)).status).toBe(201);
     expect((await startAndFinish(A, c.id)).status).toBe(201);
     const third = await api.post('/v1/journeys').set(A).send({ destinationName: 'Goa', expectedArrival: eta(), contactIds: [c.id] });
     expect(third.status).toBe(402);
+    const uid = (await db.authenticate('dev:alice'))!.id;
+    expect((await journeyAllowance(db, uid, new Date(Date.now() + 365 * DAY))).quota.freeLeft).toBe(0);
     expect(third.body.error.code).toBe('journey_quota');
     const me = await api.get('/v1/billing/me').set(A);
     expect(me.body.journeys).toMatchObject({ unlimited: false, freeLeft: 0, passLeft: 0, total: 0 });
@@ -152,12 +165,12 @@ describe('buying journeys', () => {
     const res = await api.get('/v1/billing/packs');
     expect(res.status).toBe(200);
     const e = res.body.groups.find((g: { key: string }) => g.key === 'everyday');
-    expect(e.periods.find((p: { months: number }) => p.months === 12)).toMatchObject({ available: true });
-    expect(e.periods.find((p: { months: number }) => p.months === 12).prices[0]).toEqual({ journeys: 5, priceCents: UNIT_CENTS.everyday[12] * 5 });
-    expect(e.periods.find((p: { months: number }) => p.months === 6).available).toBe(true);
-    expect(res.body.groups.find((g: { key: string }) => g.key === 'frequent').periods.find((p: { months: number }) => p.months === 1).available).toBe(false);
+    expect(e.periods.find((p: { months: number }) => p.months === 12).prices[1]).toMatchObject({ available: true });
+    expect(e.periods.find((p: { months: number }) => p.months === 12).prices[0]).toMatchObject({ journeys: 5, priceCents: 500, available: false });
+    expect(e.periods.find((p: { months: number }) => p.months === 6).prices[0].available).toBe(true);
+    expect(res.body.groups.find((g: { key: string }) => g.key === 'frequent').periods.find((p: { months: number }) => p.months === 1).prices[0].available).toBe(false);
     expect(res.body.single.available).toBe(true);
-    expect(res.body.freeJourneysPerMonth).toBe(2);
+    expect(res.body.freeLimit).toBe(2);
   });
 
   it('turns a pass from the app into a checkout only for what it says, and refuses a changed one', async () => {
@@ -174,13 +187,61 @@ describe('buying journeys', () => {
     expect((await api.post('/v1/billing/pass-ticket').send({ kind: 'single' })).status).toBe(401);
   });
 
+  it('opens the website with a link that can only buy, for the person who asked', async () => {
+    expect((await api.post('/v1/billing/shop-ticket')).status).toBe(401);
+    const t = await api.post('/v1/billing/shop-ticket').set(A);
+    expect(t.status).toBe(201);
+    const url = new URL(t.body.url);
+    expect(url.search).toBe('');
+    const token = url.hash.replace('#shop=', '');
+    const buy = (body: object) => api.post('/v1/billing/shop-checkout').send(body);
+
+    // It is no sign-in, and it is not a pass for one fixed choice; that one is not a shop link either.
+    expect((await api.get('/v1/billing/me').set({ Authorization: `Bearer ${token}` })).status).toBe(401);
+    expect((await api.post('/v1/billing/pass-checkout').send({ token })).status).toBe(410);
+    const pass = await api.post('/v1/billing/pass-ticket').set(A).send({ kind: 'pack', group: 'everyday', months: 12, journeys: 10 });
+    expect((await buy({ token: new URL(pass.body.url).searchParams.get('pass'), kind: 'single' })).status).toBe(410);
+
+    expect((await buy({ token: token.slice(0, -2) + 'xx', kind: 'single' })).status).toBe(410);
+    expect((await buy({ token })).status).toBe(400);
+    expect((await buy({ token, kind: 'pack', group: 'everyday', months: 12, journeys: 7 })).status).toBe(400);
+  });
+
+  it('sends what was chosen on the website to the payment page, in the name of the person from the app', async () => {
+    const uid = (await db.authenticate('dev:alice'))!.id;
+    const sent: { product_cart: unknown; metadata: Record<string, string> }[] = [];
+    vi.stubGlobal('fetch', async (_url: string, init: { body: string }) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ checkout_url: 'https://pay.test/c', session_id: 's1' }), { status: 200 });
+    });
+    try {
+      api = request(createApp(db, cfg, undefined, noPlaces, noCloudinary, noRouting, { ...billing, products: { ...billing.products, familyYearly: 'pdt_fam' } }));
+      const token = new URL((await api.post('/v1/billing/shop-ticket').set(A)).body.url).hash.replace('#shop=', '');
+      for (const body of [{ kind: 'pack', group: 'everyday', months: 12, journeys: 10 }, { kind: 'single' }, { kind: 'family' }]) {
+        const r = await api.post('/v1/billing/shop-checkout').send({ token, ...body });
+        expect(r.body).toEqual({ checkoutUrl: 'https://pay.test/c' });
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(sent.map((x) => x.product_cart)).toEqual(['pdt_e12', 'pdt_one', 'pdt_fam'].map((product_id) => [{ product_id, quantity: 1 }]));
+    expect(sent.every((x) => x.metadata.user_id === uid)).toBe(true);
+  });
+
+  it('a shop link stops working after 30 minutes', () => {
+    const cfg = { apiKey: 'k' } as BillingConfig;
+    const token = signShopToken(cfg, 'u1', 'a@b.co', 0);
+    expect(readShopToken(cfg, token, 29 * 60_000)).toEqual({ userId: 'u1', email: 'a@b.co' });
+    expect(readShopToken(cfg, token, 31 * 60_000)).toBeNull();
+  });
+
   it('makes a pass from a paid payment, once, for the person in the metadata', async () => {
     const uid = (await db.authenticate('dev:alice'))!.id;
     expect((await signedWebhook(paid(uid))).body.result).toBe('created');
     expect((await signedWebhook(paid(uid))).body.result).toBe('duplicate');
     const list = await db.listJourneyPasses(uid);
     expect(list).toHaveLength(1);
-    expect(list[0]).toMatchObject({ kind: 'everyday', months: 12, journeys: 10, amountCents: 400 });
+    expect(list[0]).toMatchObject({ kind: 'everyday', months: 12, journeys: 10, amountCents: 1500 });
     const me = await api.get('/v1/billing/me').set(A);
     expect(me.body.journeys).toMatchObject({ freeLeft: 2, passLeft: 10, total: 12 });
     // Pass holders get the limits of Plus (10 contacts).
@@ -208,4 +269,17 @@ describe('buying journeys', () => {
   it('refuses an unsigned webhook', async () => {
     expect((await api.post('/v1/billing/webhook').send(paid('x'))).status).toBe(401);
   });
+});
+
+it('grants travel tools per usable pack and reserves insights for Pro',async()=>{
+  const userId=(await db.authenticate('dev:alice'))!.id;
+  const tools=async()=> (await api.get('/v1/billing/me').set(A)).body.tools;
+  expect(await tools()).toEqual({travel:false,insights:false});
+  const startsAt=new Date().toISOString(),expiresAt=new Date(Date.now()+DAY).toISOString();
+  await db.createJourneyPass({userId,kind:'single',months:12,journeys:1,amountCents:149,paymentId:'one',startsAt,expiresAt});
+  expect(await tools()).toEqual({travel:false,insights:false});
+  await db.createJourneyPass({userId,kind:'everyday',months:1,journeys:5,amountCents:900,paymentId:'explorer',startsAt,expiresAt});
+  expect(await tools()).toEqual({travel:true,insights:false});
+  await db.createJourneyPass({userId,kind:'frequent',months:1,journeys:50,amountCents:4900,paymentId:'pro',startsAt,expiresAt});
+  expect(await tools()).toEqual({travel:true,insights:true});
 });

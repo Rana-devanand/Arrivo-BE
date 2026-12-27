@@ -1,3 +1,4 @@
+import { encodePolyline } from '../src/lib/polyline.js';
 import request from 'supertest';
 import { beforeEach, describe, expect, it } from 'vitest';
 
@@ -93,4 +94,46 @@ describe('5-minute sweep (FR-TRK-22)', () => {
     expect(ok.status).toBe(200);
     expect(ok.body).toHaveProperty('checked');
   });
+});
+
+describe('journey safety prompts',()=>{
+  it('escalates an unanswered stop exactly once and accepts a later response',async()=>{
+    const j=await start();
+    const path='/v1/companion/'+j.id;
+    await api.post(path).set(C).send({enabled:true});
+    const now=Date.now();
+    await db.addLocationPoints(j.id,Array.from({length:18},(_,i)=>({lat:30,lng:76,accuracy:10,recordedAt:new Date(now+i*MIN).toISOString()})));
+    await sweep(db,noPlaces,now+14*MIN);
+    expect((await db.companion(j.id)).pending).toBeUndefined();
+    await sweep(db,noPlaces,now+17*MIN);
+    expect((await db.companion(j.id)).pending).toBe('stop');
+    await sweep(db,noPlaces,now+28*MIN);
+    await sweep(db,noPlaces,now+33*MIN);
+    expect(bobGot('journey_progress').filter(n=>n.title.includes('missed'))).toHaveLength(1);
+    expect((await api.post(path).set(C).send({reply:'safe'})).body.prompt).toBeNull();
+  });
+  it('rejects low-quality GPS and detects a sustained night detour',async()=>{
+    const j=await start({routePolyline:encodePolyline([{lat:30,lng:76},{lat:30,lng:76.1},{lat:30,lng:76.2}])});
+    const path='/v1/companion/'+j.id;
+    await api.post(path).set(C).send({enabled:true,night:true});
+    const now=Date.now();
+    await db.addLocationPoints(j.id,Array.from({length:9},(_,i)=>({lat:30.013,lng:76.02+i/1000,accuracy:i<4?500:12,recordedAt:new Date(now+i*MIN).toISOString()})));
+    await sweep(db,noPlaces,now+4*MIN);
+    expect((await db.companion(j.id)).pending).toBeUndefined();
+    await sweep(db,noPlaces,now+8*MIN);
+    expect((await db.companion(j.id)).pending).toBe('route');
+    await api.post(path).set(C).send({reply:'detour'});
+    await sweep(db,noPlaces,now+9*MIN);
+    expect((await db.companion(j.id)).pending).toBeNull();
+  });
+});
+
+it('suspends pending checks and hides shared battery on pause',async()=>{
+  const {id,trackToken}=await start();
+  const s=await db.companion(id);
+  await db.saveCompanion(id,{...s,enabled:true,pending:'stop',asked:Date.now(),battery:34});
+  expect((await api.post('/v1/track/'+trackToken+'/sharing').send({paused:true})).status).toBe(200);
+  expect(await db.companion(id)).toMatchObject({pending:null,battery:null});
+  await sweep(db,noPlaces,at(20));
+  expect(bobGot('journey_progress')).toHaveLength(0);
 });

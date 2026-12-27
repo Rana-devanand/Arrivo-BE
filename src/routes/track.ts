@@ -52,6 +52,10 @@ export function trackRoutes(db: Db, places: PlacesProvider): Router {
     const { journey: j } = await open(String(req.params.token));
     const { paused } = parse(z.object({ paused: z.boolean() }), req.body);
     await db.setSharingPaused(j.id, paused);
+    if (paused) {
+      const state = await db.companion(j.id);
+      await db.saveCompanion(j.id,{...state,pending:null,since:Date.now(),battery:null});
+    }
     res.json({ paused });
   });
 

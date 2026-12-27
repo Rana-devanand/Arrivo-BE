@@ -24,7 +24,7 @@ export const FAMILY_MEMBERS = 2;
 export const PLAN_NAMES: Record<PlanId, string> = {
   free: 'Arrivo Free',
   plus: 'Arrivo Plus',
-  family: 'Arrivo Plus Family',
+  family: 'Family Pack',
 };
 
 export const PLAN_TAGLINES: Record<PlanId, string> = {
@@ -49,10 +49,12 @@ export function planFeatures(id: PlanId): string[] {
   }
   if (id === 'family') {
     return [
-      'Everything in Arrivo Plus, for you',
+      'Unlimited journeys for all three accounts',
+      'Family map for shared trips and check-in requests',
+      'Plate scanner, reminders and Travel Wrapped',
       `Arrivo Plus for ${FAMILY_MEMBERS} more people you invite by email`,
       'Each member uses their own Arrivo account',
-      'Paid once a year',
+      'Renews annually',
     ];
   }
   return [
@@ -78,7 +80,7 @@ export const PRICES_USD_CENTS: Record<PlanKey, number> = {
   monthly: 299,
   sixMonths: 1499,
   yearly: 2499,
-  familyYearly: 4900,
+  familyYearly: 14900,
 };
 
 /** A renewal that is late by less than this is treated as still paid (webhooks can arrive late). */

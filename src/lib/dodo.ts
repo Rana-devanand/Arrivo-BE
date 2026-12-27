@@ -24,8 +24,8 @@ export interface BillingConfig {
   /** The Arrivo website, without a trailing slash: where people go to pay. */
   siteUrl: string;
   /**
-   * One-time Dodo products for journey passes, by key ("everyday:1", "everyday:6", "frequent:12", "single"...).
-   * A pack is the product for its group and months, with the number of journeys as the quantity.
+   * One-time Dodo products for journey passes, by key ("everyday:1:5", "everyday:6:20", "frequent:12:100", "single"...).
+   * Each size and validity has its own fixed-price product, quantity one.
    */
   passProducts?: Record<string, string>;
 }

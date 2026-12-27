@@ -64,15 +64,15 @@ async function accept(headers: Record<string, string>) {
 }
 
 describe('Arrivo Plus Family (FR-BIL-10)', () => {
-  it('is in the price list at $49 a year for 2 members', async () => {
+  it('is in the price list at $149 a year for 2 members', async () => {
     const r = await api.get('/v1/billing/plans');
-    expect(r.body.family).toMatchObject({ key: 'familyYearly', priceCents: 4900, months: 12, members: 2, available: true });
+    expect(r.body.family).toMatchObject({ key: 'familyYearly', priceCents: 14900, months: 12, members: 2, available: true });
     expect(r.body.plans.map((p: { key: string }) => p.key)).toEqual(['monthly', 'sixMonths', 'yearly']);
   });
 
   it('the owner is on the Family plan, with its renewal date', async () => {
     const me = await api.get('/v1/billing/me').set(OWNER);
-    expect(me.body).toMatchObject({ plan: 'family', name: 'Arrivo Plus Family', planKey: 'familyYearly', canManage: true });
+    expect(me.body).toMatchObject({ plan: 'family', name: 'Family Pack', planKey: 'familyYearly', canManage: true });
     expect(me.body.renewsAt).toBeTruthy();
   });
 
@@ -163,4 +163,30 @@ describe('Arrivo Plus Family (FR-BIL-10)', () => {
     expect((await db.getSubscription('dev-dan'))?.planKey).toBe('familyYearly');
     expect((await api.get('/v1/billing/me').set(DAN)).body.plan).toBe('family');
   });
+});
+
+it('only shows explicitly shared, unpaused family trips and limits requests',async()=>{
+  await invite('bob@example.test');
+  await accept(BOB);
+  await invite('carol@example.test');
+  await accept(CAROL);
+  const contact = await api.post('/v1/contacts').set(OWNER).send({name:'Bob',email:'bob@example.test'});
+  await api.post('/v1/invitations/'+contact.body.inviteCode+'/accept').set(BOB);
+  const trip = await api.post('/v1/journeys').set(OWNER).send({destinationName:'Home',expectedArrival:inDays(1),contactIds:[contact.body.id]});
+  expect(trip.status).toBe(201);
+  const path='/v1/companion/'+trip.body.id;
+  const map='/v1/companion/family';
+  expect((await api.post(path).set(BOB).send({enabled:true})).status).toBe(404);
+  await api.post(path).set(OWNER).send({battery:64});
+  expect((await api.get(map).set(BOB)).body.items[0]).toMatchObject({battery:64,journeyId:trip.body.id});
+  expect((await api.get(map).set(CAROL)).body.items).toEqual([]);
+  expect((await api.get(map).set(DAN)).status).toBe(403);
+  expect((await api.post(path+'/request').set(CAROL)).status).toBe(404);
+  expect((await api.post(path+'/request').set(BOB)).status).toBe(204);
+  expect((await api.post(path+'/request').set(BOB)).status).toBe(409);
+  expect((await api.post(path).set(OWNER).send({reply:'safe'})).body.prompt).toBeNull();
+  await db.setSharingPaused(trip.body.id,true);
+  expect((await api.get(map).set(BOB)).body.items).toEqual([]);
+  await api.post('/v1/journeys/'+trip.body.id+'/cancel').set(OWNER);
+  expect((await api.get(map).set(BOB)).body.items).toEqual([]);
 });

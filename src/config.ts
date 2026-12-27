@@ -48,12 +48,12 @@ const schema = z
     DODO_PRODUCT_PLUS_MONTHLY: z.string().optional(),
     DODO_PRODUCT_PLUS_6_MONTHS: z.string().optional(),
     DODO_PRODUCT_PLUS_YEARLY: z.string().optional(),
-    /** Arrivo Plus Family, $49 a year. Optional: without it the Family plan says "not open yet". */
+    /** Family Pack, $149 a year. Optional: without it the Family plan says "not open yet". */
     DODO_PRODUCT_FAMILY_YEARLY: z.string().optional(),
     /**
      * Journey passes: a JSON object of one-time Dodo product ids, for example
-     * {"everyday:1":"pdt_..","everyday:6":"pdt_..","everyday:12":"pdt_..","frequent:1":"pdt_..","frequent:6":"pdt_..","frequent:12":"pdt_..","single":"pdt_.."}.
-     * The product price is the price of ONE journey; the cart holds as many as the person buys.
+     * {"everyday:1:5":"pdt_..","frequent:12:200":"pdt_..","single":"pdt_.."}.
+     * Use one unique product per group:months:journeys at the full pack price, quantity 1.
      */
     DODO_PASS_PRODUCTS: z.string().optional(),
     MAIL_FROM: z.string().default('Arrivo <invites@tryarrivo.com>'),

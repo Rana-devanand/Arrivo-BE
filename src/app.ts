@@ -28,6 +28,7 @@ import { trackRoutes } from './routes/track.js';
 import { placeRoutes } from './routes/places.js';
 import { contactRoutes } from './routes/contacts.js';
 import { invitationRoutes } from './routes/invitations.js';
+import { companionRoutes } from './routes/companion.js';
 import { journeyRoutes } from './routes/journeys.js';
 import { profileRoutes } from './routes/profile.js';
 import { mealRoutes } from './routes/meals.js';
@@ -128,6 +129,7 @@ export function createApp(
   app.use('/v1', planRoutes(db, routing));
   app.use('/v1', notificationRoutes(db));
   app.use('/v1', journeyRoutes(db, { watchBaseUrl: watchBaseUrl(config), photos, places }));
+  app.use('/v1', companionRoutes(db));
   app.use('/v1', safetyRoutes(db));
   app.use('/v1', destinationRoutes(db, extras.wiki ?? noWiki, extras.nearby ?? noNearbyServices));
 

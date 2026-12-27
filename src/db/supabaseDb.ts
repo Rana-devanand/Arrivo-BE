@@ -1,3 +1,4 @@
+import type { Companion } from '../domain/companion.js';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
 import { AppError } from '../lib/errors.js';
@@ -821,6 +822,20 @@ export class SupabaseDb implements Db {
     check(await this.sb.from('location_points').insert(rows), 'save location');
   }
 
+  async companion(id: string): Promise<Companion> {
+    const row = check(await this.sb.from('journeys').select('companion').eq('id',id).single(), 'read companion') as Row;
+    return row.companion ?? {version: 0};
+  }
+  async saveCompanion(id: string, state: Companion) {
+    const rows = check(await this.sb.from('journeys').update({companion:{...state, version: state.version+1}})
+      .eq('id',id).eq('companion->>version',String(state.version)).select('id'), 'update companion') as Row[];
+    return rows.length === 1;
+  }
+  async recentFixes(id: string, since: string): Promise<LocationPoint[]> {
+    const rows = check(await this.sb.from('location_points').select('lat,lng,accuracy,speed,recorded_at')
+      .eq('journey_id',id).gte('recorded_at',since).order('recorded_at',{ascending:false}).limit(1000),'recent fixes') as Row[];
+    return rows.map(r => ({lat:r.lat,lng:r.lng,accuracy:r.accuracy,speed:r.speed,recordedAt:r.recorded_at}));
+  }
   async getLastLocation(journeyId: string): Promise<LocationPoint | null> {
     const res = await this.sb
       .from('location_points')

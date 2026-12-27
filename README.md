@@ -12,6 +12,12 @@ The app signs in with Supabase and sends the access token to this API. The API
 checks the token, then reads and writes the database. Every query is scoped to
 the signed-in user, and row level security in the migration is a second layer.
 
+## Journey checks and Family map
+
+Apply `supabase/migrations/20261227000025_companion.sql` after the earlier migrations, before releasing the API. Keep the five-minute internal sweep enabled and test notifications on a staging account. Pausing hides the journey from the Family map and clears the pending prompt. The optional checks rely on recent GPS. The ten-minute response window starts when the server creates the prompt.
+
+The app uses `POST /v1/companion/:id` for settings and replies. Family viewers use `GET /v1/companion/family` and `POST /v1/companion/:id/request`. Membership alone grants no access to locations. Check the billing product mappings in `.env.example` before enabling checkout. Each pack size and validity needs its own full-price product. Keep older per-journey IDs for pending webhook deliveries only.
+
 ## Quick start (no Supabase needed)
 
 ```bash

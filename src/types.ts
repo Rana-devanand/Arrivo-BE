@@ -292,7 +292,7 @@ export interface Journey {
   placeAlerts: boolean;
   /** The phone's offset from UTC in minutes when the trip started, to know what time of day it is for them. */
   tzOffsetMinutes: number | null;
-  /** The journey pass this journey was paid from, or null when it used the free journeys of the month. */
+  /** The journey pass this journey was paid from, or null when it used the free allowance or unlimited access. */
   passId?: string | null;
 }
 

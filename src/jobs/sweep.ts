@@ -1,3 +1,4 @@
+import { checkJourney } from '../routes/companion.js';
 import type { Db } from '../db/types.js';
 import { alertExpiredTimers } from './safetyTimers.js';
 import { errorText, logError, logInfo } from '../lib/log.js';
@@ -40,6 +41,7 @@ export async function sweep(db: Db, places: PlacesProvider, nowMs = Date.now()):
   for (const j of journeys) {
     try {
       if (j.sharingPaused) continue;
+      await checkJourney(db,j,nowMs).catch((e: unknown) => logError('[sweep] check-in failed: '+errorText(e)));
       // A meal question does not depend on the location, so it goes before the quiet check.
       if (await maybeAskMeal(db, j, j.ownerId, nowMs)) mealQuestions++;
       const last = await db.getLastLocation(j.id);

@@ -138,9 +138,13 @@ describe('WhatsApp webhook (FR-NOT-16)', () => {
   });
 
   it('only the contacts on this journey are messaged, and only for journey updates', async () => {
+    // This scenario needs two contact slots.
+    await db.createJourneyPass({ userId:'dev-asha',kind:'everyday',months:1,journeys:5,amountCents:900,
+      paymentId:'fixture',startsAt:new Date().toISOString(),expiresAt:new Date(Date.now()+86400000).toISOString() });
     const a = await addContact('asha', 'Mom');
     const b = await api.post('/v1/contacts').set(as('asha')).send({ name: 'Dad', phone: '+91 91111 22222' });
     await inbound('919812345678', `JOIN ${a.inviteCode}`);
+    expect(b.status).toBe(201);
     await inbound('919800000001', `JOIN ${b.body.inviteCode}`);
     await vi.waitFor(() => expect(db.contacts.get(b.body.id)?.whatsapp?.inAt).toBeTruthy());
     sent = [];

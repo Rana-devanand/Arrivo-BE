@@ -16,18 +16,17 @@ import {
   hasPlus,
 } from '../domain/plans.js';
 import {
-  FREE_JOURNEYS_PER_MONTH,
+  FREE_JOURNEYS,
   PASS_GROUPS,
   PASS_MONTHS,
   SINGLE_PASS,
   SINGLE_PRODUCT_KEY,
-  UNIT_CENTS,
   packPriceCents,
   productKey,
   savePercent,
   type PassGroup,
 } from '../domain/passes.js';
-import { applyPassPayment, asChoice, cartOf, journeyAllowance, priceOf, readPassToken, signPassToken, type PassChoice } from '../lib/passes.js';
+import { applyPassPayment, asChoice, cartOf, journeyAllowance, priceOf, readPassToken, readShopToken, signPassToken, signShopToken, type PassChoice } from '../lib/passes.js';
 import type { Db } from '../db/types.js';
 import { COUNTRIES } from '../domain/countries.js';
 import { isLive } from '../domain/coupons.js';
@@ -65,6 +64,7 @@ const passChoiceSchema = z.object({
   months: z.number().int().optional(),
   journeys: z.number().int().optional(),
 });
+const shopCheckoutSchema = z.object({ token: z.string().min(20).max(2000), kind: z.enum(['pack', 'single', 'family']) });
 const passTokenSchema = z.object({ token: z.string().min(20).max(2000) });
 const checkoutSchema = z.object({
   ticket: z.string().min(20).max(100),
@@ -97,7 +97,7 @@ export function billingRoutes(
   const auth = requireAuth(db);
 
   /** Whether this person may start paying for [plan] now. Returns the email the payment is made with. */
-  async function assertCanSubscribe(user: AuthUser, plan: z.infer<typeof planKey>): Promise<string> {
+  async function assertCanSubscribe(user: Pick<AuthUser, 'id' | 'email'>, plan: z.infer<typeof planKey>): Promise<string> {
     if (!billing) throw notSetUp();
     if (!user.email) throw badRequest('Your account has no email address. Add one to subscribe.');
     if (plan === FAMILY_KEY && !billing.products.familyYearly) {
@@ -193,6 +193,10 @@ export function billingRoutes(
       canManage: !via && !!sub?.dodoCustomerId,
       familyMemberOf: via ? { ownerName: owner } : null,
       // Journeys left (FR-BIL-13). `unlimited` is for subscribers from before journey passes.
+      tools: {
+        travel: allowance.unlimited || allowance.quota.passes.some(p => p.left > 0 && p.kind !== 'single'),
+        insights: allowance.unlimited || allowance.quota.passes.some(p => p.left > 0 && p.kind === 'frequent'),
+      },
       journeys: { unlimited: allowance.unlimited, ...allowance.quota },
     });
   });
@@ -277,7 +281,7 @@ export function billingRoutes(
 
   /**
    * Journey passes (FR-BIL-13): journeys paid for once, no renewal. The prices and sizes for the app and the website.
-   * Public. A group or period is `available` only when its Dodo product is set up.
+   * Public. A pack size and duration combination is `available` only when its Dodo product is set up.
    */
   r.get('/billing/packs', (_req, res) => {
     res.set('Cache-Control', 'public, max-age=300');
@@ -290,10 +294,15 @@ export function billingRoutes(
         journeys: g.journeys,
         periods: PASS_MONTHS.map((months) => ({
           months,
-          unitCents: UNIT_CENTS[key][months],
-          savePercent: savePercent(key, months),
-          available: !!billing?.passProducts?.[productKey(key, months)],
-          prices: g.journeys.map((n) => ({ journeys: n, priceCents: packPriceCents({ group: key, months, journeys: n }) })),
+          prices: g.journeys.map((journeys) => {
+            const choice = { group: key, months, journeys };
+            const priceCents = packPriceCents(choice);
+            return {
+              journeys, priceCents, unitCents: Math.round(priceCents / journeys),
+              savePercent: savePercent(choice),
+              available: !!billing?.passProducts?.[productKey(choice)],
+            };
+          }),
         })),
       };
     });
@@ -301,7 +310,11 @@ export function billingRoutes(
       currency: 'USD',
       groups,
       single: { priceCents: SINGLE_PASS.cents, validMonths: SINGLE_PASS.validMonths, available: !!billing?.passProducts?.[SINGLE_PRODUCT_KEY] },
-      freeJourneysPerMonth: FREE_JOURNEYS_PER_MONTH,
+      freeLimit: FREE_JOURNEYS,
+      family: {
+        priceCents: PRICES_USD_CENTS[FAMILY_KEY], months: PLAN_MONTHS[FAMILY_KEY],
+        members: FAMILY_MEMBERS, available: !!billing?.products.familyYearly,
+      },
     });
   });
 
@@ -347,6 +360,40 @@ export function billingRoutes(
       const pass = readPassToken(billing, token);
       if (!pass) throw gone('This link has expired. Open Arrivo and choose your journeys again.');
       res.status(201).json({ checkoutUrl: await startPassCheckout(pass.userId, pass.email, pass.choice), priceCents: priceOf(pass.choice) });
+    },
+  );
+
+  /**
+   * The app shows no prices: it opens the website with this link and the person chooses there. The token goes
+   * after the # so it reaches no server log and no other site. It names who is buying and is not a sign-in.
+   */
+  r.post(
+    '/billing/shop-ticket',
+    rateLimit({ windowMs: 60_000, limit: 10, standardHeaders: 'draft-7', legacyHeaders: false }),
+    auth,
+    (req, res) => {
+      if (!billing) throw notSetUp();
+      const user = userOf(req);
+      if (!user.email) throw badRequest('Your account has no email address. Add one to buy journeys.');
+      res.status(201).json({ url: `${billing.siteUrl}/pricing#shop=${signShopToken(billing, user.id, user.email)}`, expiresInMinutes: TICKET_MINUTES });
+    },
+  );
+
+  /** Called by the website: what the person chose there becomes a Dodo checkout. */
+  r.post(
+    '/billing/shop-checkout',
+    rateLimit({ windowMs: 60_000, limit: 20, standardHeaders: 'draft-7', legacyHeaders: false }),
+    async (req, res) => {
+      if (!billing) throw notSetUp();
+      const { token, kind } = parse(shopCheckoutSchema, req.body);
+      const buyer = readShopToken(billing, token);
+      if (!buyer) throw gone('This link has expired. Open Arrivo and tap "Continue to website" again.');
+      if (kind === 'family') {
+        const email = await assertCanSubscribe({ id: buyer.userId, email: buyer.email }, FAMILY_KEY);
+        res.status(201).json({ checkoutUrl: await startCheckout(buyer.userId, email, FAMILY_KEY) });
+        return;
+      }
+      res.status(201).json({ checkoutUrl: await startPassCheckout(buyer.userId, buyer.email, choiceOf(req.body)) });
     },
   );
 
