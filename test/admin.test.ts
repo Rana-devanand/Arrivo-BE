@@ -154,6 +154,37 @@ describe('admin dashboard', () => {
       expect(res.body.users[0].id).toBe('dev-carol'); // most journeys first
     });
 
+    it('an ADMIN completes a running journey without claiming the person arrived', async () => {
+      const id = await carolTravels();
+      const path = `/v1/admin/users/dev-carol/journeys/${id}/complete`;
+      const res = await api.post(path).set(A);
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({ id, status: 'completed', arrivedAt: null });
+      expect(res.body.endedAt).toBeTruthy();
+      for (const key of ['trackToken', 'destinationLat', 'routePolyline']) expect(res.body).not.toHaveProperty(key);
+      expect((await api.get('/v1/journeys/active').set(C)).status).toBe(404);
+
+      const toBob = await db.listNotifications('dev-bob', 50);
+      const closed = toBob.filter((n) => n.title.includes('closed by Arrivo'));
+      expect(closed).toHaveLength(1);
+      expect(toBob.some((n) => n.title.includes('arrived safely'))).toBe(false);
+      expect((await db.listNotifications('dev-carol', 50)).some((n) => n.title.includes('closed by Arrivo'))).toBe(true);
+
+      // Repeating it changes nothing and tells nobody again.
+      expect((await api.post(path).set(A)).status).toBe(200);
+      expect((await db.listNotifications('dev-bob', 50)).filter((n) => n.title.includes('closed by Arrivo'))).toHaveLength(1);
+    });
+
+    it('only an ADMIN can complete it, and only a journey that is still running', async () => {
+      const id = await carolTravels();
+      const path = `/v1/admin/users/dev-carol/journeys/${id}/complete`;
+      expect((await api.post(path)).status).toBe(401);
+      expect((await api.post(path).set(C)).status).toBe(403);
+      expect((await api.post(`/v1/admin/users/dev-bob/journeys/${id}/complete`).set(A)).status).toBe(404);
+      await api.post(`/v1/journeys/${id}/cancel`).set(C);
+      expect((await api.post(path).set(A)).status).toBe(409);
+    });
+
     it('a USER cannot read either', async () => {
       await carolTravels();
       expect((await api.get('/v1/admin/notifications').set(B)).status).toBe(403);

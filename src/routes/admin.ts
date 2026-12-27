@@ -10,6 +10,7 @@ import { AppError, badRequest, conflict, forbidden, notFound } from '../lib/erro
 import { errorText, logError, logInfo } from '../lib/log.js';
 import { deliverPlaceAlert, getLandmarkSource } from '../lib/landmarks.js';
 import { deliverMealQuestion } from '../lib/meals.js';
+import { notifyFollowers, notifyUser } from '../lib/notify.js';
 import { getPushSender, tokenTag } from '../lib/push.js';
 import { requireAuth, userOf } from '../middleware/auth.js';
 import { parse } from '../middleware/errors.js';
@@ -400,6 +401,40 @@ export function adminRoutes(db: Db, billing: BillingConfig | null = null): Route
     if (!users.some((u) => u.id === id)) throw notFound('User not found');
     const journeys = await db.listJourneys(id, { limit: 100 });
     res.json({ journeys: journeys.map(adminJourney) });
+  });
+
+  /**
+   * Marks a running journey as completed for the traveller, for example when they forgot to. Nobody saw them arrive, so
+   * `arrivedAt` stays empty and their contacts are told that Arrivo closed it, never that they "arrived safely".
+   * Safe to repeat. Sharing stops: the phone's next location is refused, which ends the journey in the app.
+   */
+  r.post('/admin/users/:id/journeys/:journeyId/complete', async (req, res) => {
+    const ownerId = String(req.params.id);
+    const id = String(req.params.journeyId);
+    const updated = await db.updateJourney(ownerId, id, { status: 'completed', endedAt: new Date().toISOString() }, ['active', 'overdue']);
+    if (!updated) {
+      const j = await db.getJourney(ownerId, id);
+      if (!j) throw notFound('Journey not found');
+      if (j.status !== 'completed') throw conflict(`This journey was already ${j.status}`);
+      return void res.json(adminJourney(j));
+    }
+    logInfo(`[admin] journey completed admin=${userOf(req).id} owner=${ownerId} journey=${id}`);
+    const who = (await db.getDisplayName(ownerId)) || 'Someone';
+    await Promise.all([
+      notifyFollowers(db, ownerId, updated.contactIds, {
+        type: 'journey_cancelled',
+        title: `${who}'s journey was closed by Arrivo`,
+        body: `The trip to ${updated.destinationName} is marked as completed. ${who} did not confirm arriving, so check with them.`,
+        data: { journeyId: id },
+      }),
+      notifyUser(db, ownerId, {
+        type: 'journey_cancelled',
+        title: 'Your journey was closed by Arrivo',
+        body: `The trip to ${updated.destinationName} is marked as completed. Your location is no longer shared.`,
+        data: { journeyId: id },
+      }),
+    ]);
+    res.json(adminJourney(updated));
   });
 
   return r;

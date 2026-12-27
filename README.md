@@ -177,6 +177,7 @@ All routes are under `/v1` and need `Authorization: Bearer <token>`, except
 | GET | `/admin/notifications?limit=` | ADMIN only: newest saved notifications (default 300, max 1000) with recipient, traveller, message and place name. Never coordinates |
 | GET | `/admin/journey-activity` | ADMIN only: per user the journey count, and per journey the notifications sent, recipients and place names |
 | GET | `/admin/users/:id/journeys` | ADMIN only: that user's last 100 journeys, without coordinates, route, photo or tokens |
+| POST | `/admin/users/:id/journeys/:journeyId/complete` | ADMIN only: mark a running journey as completed for the traveller (safe to repeat; 409 when it was cancelled). `arrivedAt` stays empty, and the contacts and the traveller are told that Arrivo closed it, never that they arrived safely |
 | POST | `/me/avatar/ticket` | signed, one-user permit to upload a profile photo to Cloudinary |
 | DELETE | `/me` | request account deletion (ends a journey in progress first) |
 | POST | `/devices` | save a push token |

@@ -207,6 +207,11 @@ const toJourney = (r: Row, contactIds: string[]): Journey => ({
  * query is explicitly scoped to the owner. Row level security in the migration
  * is defence in depth for anything that talks to the database directly.
  */
+/** The sign-in service could not answer (down, or too many requests). That says nothing about the token itself. */
+export function isPassing(error: { status?: number }): boolean {
+  return !error.status || error.status === 429 || error.status >= 500;
+}
+
 export class SupabaseDb implements Db {
   private readonly sb: SupabaseClient;
   private readonly cache = new Map<string, { user: AuthUser; at: number }>();
@@ -219,6 +224,9 @@ export class SupabaseDb implements Db {
     const hit = this.cache.get(token);
     if (hit && Date.now() - hit.at < 30_000) return hit.user;
     const { data, error } = await this.sb.auth.getUser(token);
+    if (error && isPassing(error)) {
+      throw new AppError(503, 'auth_unavailable', 'Arrivo could not check your sign-in right now. Please try again.');
+    }
     if (error || !data.user) return null;
     const meta = (data.user.user_metadata ?? {}) as Row;
     const user: AuthUser = {

@@ -238,6 +238,7 @@ export class MemoryDb implements Db {
   async listNotifications(userId: string, limit: number): Promise<AppNotification[]> {
     return this.notifications
       .filter((n) => n.userId === userId)
+      .reverse() // two saved in the same millisecond: the later one still comes first
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .slice(0, limit)
       .map(({ userId: _u, ...n }) => n);
