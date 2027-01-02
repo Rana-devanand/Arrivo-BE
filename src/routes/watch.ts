@@ -11,7 +11,8 @@ import { gone, notFound } from '../lib/errors.js';
  */
 export function watchRoutes(db: Db): Router {
   const r = Router();
-  r.use(rateLimit({ windowMs: 60_000, limit: 60, standardHeaders: 'draft-7', legacyHeaders: false }));
+  // Only this path: the router sits on /v1, so without it every other route would share the 60 calls too.
+  r.use('/watch', rateLimit({ windowMs: 60_000, limit: 60, standardHeaders: 'draft-7', legacyHeaders: false }));
 
   r.get('/watch/:token', async (req, res) => {
     const token = String(req.params.token);

@@ -56,8 +56,9 @@ export function createApp(
   setLandmarkSource(extras.wiki ?? null);
   const app = express();
   app.disable('x-powered-by');
-  // Behind a proxy (Vercel, Render...) the real client address is in X-Forwarded-For.
-  if (process.env.TRUST_PROXY || process.env.VERCEL) app.set('trust proxy', 1);
+  // Behind a proxy (Cloud Run, which sets K_SERVICE, Vercel, Render...) the real client address is in
+  // X-Forwarded-For. Without this every user shares one rate limit.
+  if (process.env.TRUST_PROXY || process.env.VERCEL || process.env.K_SERVICE) app.set('trust proxy', 1);
   app.use(helmet());
   // Read by requireAuth: with two-step sign-in on, a token that has not passed the SMS code is refused.
   app.use((req, _res, next) => {
