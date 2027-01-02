@@ -175,6 +175,7 @@ CREATE TABLE public.subscriptions (
   last_event_at timestamp with time zone NOT NULL DEFAULT now(),
   updated_at timestamp with time zone NOT NULL DEFAULT now(),
   plan_key text CHECK (plan_key = ANY (ARRAY['monthly'::text, 'sixMonths'::text, 'yearly'::text, 'familyYearly'::text])),
+  payment_mode text CHECK (payment_mode = ANY (ARRAY['test'::text, 'live'::text])),
   CONSTRAINT subscriptions_pkey PRIMARY KEY (user_id),
   CONSTRAINT subscriptions_user_id_fkey FOREIGN KEY (user_id) REFERENCES auth.users(id)
 );
@@ -240,8 +241,18 @@ CREATE TABLE public.coupons (
   ends_at timestamp with time zone NOT NULL,
   dodo_discount_id text,
   active boolean NOT NULL DEFAULT true,
+  payment_mode text CHECK (payment_mode = ANY (ARRAY['test'::text, 'live'::text])),
   created_by uuid,
   created_at timestamp with time zone NOT NULL DEFAULT now(),
   CONSTRAINT coupons_pkey PRIMARY KEY (id),
   CONSTRAINT coupons_created_by_fkey FOREIGN KEY (created_by) REFERENCES auth.users(id)
+);
+-- One row. live_payments: true = real money, false = Dodo test mode. Server only (RLS on, no policies, no grants).
+CREATE TABLE public.system_setting (
+  id boolean NOT NULL DEFAULT true CHECK (id),
+  live_payments boolean NOT NULL DEFAULT false,
+  updated_at timestamp with time zone NOT NULL DEFAULT now(),
+  updated_by uuid,
+  CONSTRAINT system_setting_pkey PRIMARY KEY (id),
+  CONSTRAINT system_setting_updated_by_fkey FOREIGN KEY (updated_by) REFERENCES auth.users(id)
 );

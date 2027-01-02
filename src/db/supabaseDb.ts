@@ -20,6 +20,7 @@ import type {
   Household,
   PlanKey,
   Subscription,
+  SystemSetting,
   Contact,
   ContactStatus,
   FollowedJourney,
@@ -60,6 +61,7 @@ const toCoupon = (r: Row): Coupon => ({
   endsAt: r.ends_at,
   dodoDiscountId: r.dodo_discount_id ?? null,
   active: r.active,
+  paymentMode: r.payment_mode ?? null,
   createdAt: r.created_at,
 });
 
@@ -115,6 +117,13 @@ const toSubscription = (r: Row): Subscription => ({
   currentPeriodEnd: r.current_period_end ?? null,
   lastEventAt: r.last_event_at,
   planKey: r.plan_key ?? null,
+  paymentMode: r.payment_mode ?? null,
+});
+
+const toSystemSetting = (r: Row): SystemSetting => ({
+  livePayments: r.live_payments,
+  updatedAt: r.updated_at,
+  updatedBy: r.updated_by ?? null,
 });
 
 const toFamilyMember = (r: Row): FamilyMember => ({
@@ -159,6 +168,7 @@ const toPass = (r: Row): JourneyPass => ({
   journeys: r.journeys,
   amountCents: r.amount_cents,
   paymentId: r.payment_id,
+  paymentMode: r.payment_mode ?? null,
   startsAt: r.starts_at,
   expiresAt: r.expires_at,
   createdAt: r.created_at,
@@ -1096,6 +1106,7 @@ export class SupabaseDb implements Db {
         journeys: p.journeys,
         amount_cents: p.amountCents,
         payment_id: p.paymentId,
+        payment_mode: p.paymentMode ?? null,
         starts_at: p.startsAt,
         expires_at: p.expiresAt,
       })
@@ -1137,6 +1148,21 @@ export class SupabaseDb implements Db {
     return res.count ?? 0;
   }
 
+  async getSystemSetting(): Promise<SystemSetting | null> {
+    const res = await this.sb.from('system_setting').select('*').eq('id', true).maybeSingle();
+    const row = check(res, 'read system setting') as Row | null;
+    return row ? toSystemSetting(row) : null;
+  }
+
+  async setLivePayments(live: boolean, adminId: string): Promise<SystemSetting> {
+    const res = await this.sb
+      .from('system_setting')
+      .upsert({ id: true, live_payments: live, updated_by: adminId, updated_at: new Date().toISOString() }, { onConflict: 'id' })
+      .select('*')
+      .single();
+    return toSystemSetting(check(res, 'save system setting') as Row);
+  }
+
   async getSubscription(userId: string): Promise<Subscription | null> {
     const res = await this.sb.from('subscriptions').select('*').eq('user_id', userId).maybeSingle();
     const row = check(res, 'read subscription') as Row | null;
@@ -1161,6 +1187,7 @@ export class SupabaseDb implements Db {
           current_period_end: s.currentPeriodEnd,
           last_event_at: s.lastEventAt,
           ...(s.planKey !== undefined ? { plan_key: s.planKey } : {}),
+          payment_mode: s.paymentMode ?? null,
           updated_at: new Date().toISOString(),
         },
         { onConflict: 'user_id' },
@@ -1180,6 +1207,7 @@ export class SupabaseDb implements Db {
         ends_at: c.endsAt,
         dodo_discount_id: c.dodoDiscountId,
         active: c.active,
+        payment_mode: c.paymentMode ?? null,
         created_by: c.createdBy,
       })
       .select('*')

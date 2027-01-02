@@ -16,6 +16,7 @@ import type {
   PlanKey,
   JourneyPass,
   Subscription,
+  SystemSetting,
   Contact,
   ContactStatus,
   FollowedJourney,
@@ -212,6 +213,10 @@ export interface Db {
   countJourneysByPass(userId: string): Promise<Record<string, number>>;
   /** Journeys started since [sinceIso] on no pass (the free ones), not counting cancelled ones. */
   countFreeJourneysSince(userId: string, sinceIso: string): Promise<number>;
+  /** System-wide settings (live or test payments). Null when the row is missing. */
+  getSystemSetting(): Promise<SystemSetting | null>;
+  setLivePayments(live: boolean, adminId: string): Promise<SystemSetting>;
+
   getSubscription(userId: string): Promise<Subscription | null>;
   getSubscriptionByDodoId(dodoSubscriptionId: string): Promise<Subscription | null>;
   upsertSubscription(sub: Subscription): Promise<void>;

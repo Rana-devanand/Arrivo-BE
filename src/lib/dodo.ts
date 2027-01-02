@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
 import { PLAN_MONTHS } from '../domain/plans.js';
-import type { PlanKey } from '../types.js';
+import type { PaymentMode, PlanKey } from '../types.js';
 import { AppError } from './errors.js';
 import { logError } from './log.js';
 
@@ -13,7 +13,7 @@ import { logError } from './log.js';
 export interface BillingConfig {
   apiKey: string;
   /** Test keys only work against the test address, live keys against the live one. */
-  mode: 'test' | 'live';
+  mode: PaymentMode;
   /** The signing secret of the webhook ("whsec_..."). */
   webhookSecret: string;
   /**

@@ -114,6 +114,7 @@ Run them in order with `supabase db push` (from `backend/`):
 - `20261107000013_api_cache.sql`: `api_cache`, the shared lookup cache for destination information and nearby services. Server-only (row level security on, no policies). Keys are places, never people.
 - `20261226000023_code_invites.sql`: contacts may have only an invite code, and `app_share_url()` reads the Vault secret `arrivo_app_url`. Run it before deploying the backend that serves `/contacts/invite`.
 - `20261109000015_coupons.sql`: `coupons`, the discount offers admins make (code, percentage, start and end, the Dodo discount id). Server-only (row level security on, no policies). Run it by hand in the Supabase SQL editor, and before deploying the backend that serves `/admin/coupons` and `/billing/offers`.
+- `20270102000027_system_setting.sql`: `system_setting` (one row, `live_payments`, who changed it and when; server-only) and a `payment_mode` column on `subscriptions`, `journey_passes` and `coupons`. Run it **before** deploying the backend that reads it: without it nobody can start a payment and webhooks fail (Dodo sends them again).
 
 ## Environment
 
@@ -136,10 +137,25 @@ Run them in order with `supabase db push` (from `backend/`):
 | `RESEND_API_KEY` | | enables invitation emails (Resend). Empty = no email, code sharing only |
 | `FIREBASE_SERVICE_ACCOUNT` | | enables push notifications (Firebase Cloud Messaging). The service account key as JSON or base64. Empty = in-app notifications only. Phones register with `POST /v1/devices` and leave with `DELETE /v1/devices` |
 | `SITE_URL` | | the Arrivo website. Checkout returns here (`/pricing/success`, `/pricing/cancelled`) and it is allowed by CORS |
-| `DODO_API_KEY` / `DODO_MODE` / `DODO_WEBHOOK_SECRET` | `test` | Dodo Payments. Mode is `test` or `live` (a production server in `test` mode logs a warning, and nobody can really pay). The webhook is `POST /v1/billing/webhook`. Empty = Plus cannot be bought |
-| `DODO_PRODUCT_PLUS_MONTHLY` / `_6_MONTHS` / `_YEARLY` | | the Dodo product id of each Arrivo Plus plan |
-| `DODO_PRODUCT_FAMILY_YEARLY` | | the Dodo product id of Arrivo Plus Family ($49 a year). Empty = Family shows "not open yet". Family members: `GET /v1/family`, `POST /v1/family/members {email}`, `DELETE /v1/family/members/:id` (unanswered invitations only), `GET /v1/family/invites`, `POST /v1/family/invites/:id/accept|decline` |
+| `DODO_TEST_API_KEY` / `DODO_LIVE_API_KEY` | | Dodo Payments API key of each mode. Which mode is used is a setting in the database, see "Live and test payments" |
+| `DODO_TEST_WEBHOOK_SECRET` / `DODO_LIVE_WEBHOOK_SECRET` | | signing secret of each mode's webhook, both to `POST /v1/billing/webhook`. They must differ: the secret is what tells a test payment from a real one |
+| `DODO_TEST_PASS_PRODUCTS` / `DODO_LIVE_PASS_PRODUCTS` | | JSON of the one-time journey pass products (see `.env.example`) |
+| `DODO_TEST_PRODUCT_FAMILY_YEARLY` / `DODO_LIVE_PRODUCT_FAMILY_YEARLY` | | the product id of the Family Pack. Empty = Family shows "not open yet". Family members: `GET /v1/family`, `POST /v1/family/members {email}`, `DELETE /v1/family/members/:id` (unanswered invitations only), `GET /v1/family/invites`, `POST /v1/family/invites/:id/accept|decline` |
+| `DODO_TEST_PRODUCT_PLUS_MONTHLY` / `_6_MONTHS` / `_YEARLY`, and `DODO_LIVE_...` | | Arrivo Plus subscriptions, no longer sold |
+| `DODO_API_KEY`, `DODO_WEBHOOK_SECRET`, `DODO_PASS_PRODUCTS`, `DODO_PRODUCT_...` | | the older names, without `TEST` or `LIVE`. They still work and always mean test mode. `DODO_MODE` is no longer read and can be removed: purchases saved before `payment_mode` existed count as test |
 | `MAIL_FROM` | `Arrivo <invites@tryarrivo.com>` | sender; the domain must be verified in Resend |
+
+### Live and test payments
+
+`system_setting.live_payments` decides: `true` = real money, `false` (default) = Dodo test mode. An admin switches it in the
+admin settings (website or app), or you edit the row in Supabase. No restart is needed.
+
+- Starting a payment reads the setting from the database every time. Prices and lists may be up to 10 seconds behind (the public price list 30).
+- Live cannot be switched on from the admin settings while live keys or products are missing; the answer names them. Test can always be switched on.
+- Only new payments follow the switch. Each purchase is saved with its `payment_mode`, and renewals, cancellations, the customer portal and ending an offer use that mode's keys.
+- What was paid in test mode gives access only while test mode is on. What was paid live always counts.
+- A person has one subscription row: a live subscription replaces a test one, never the other way round.
+- Setting cannot be read: the last known value is used for up to 5 minutes, then starting a payment answers 503. It never falls back to test, which would let people pay with a test card.
 
 ### Live cache (Upstash Redis, optional)
 
@@ -177,6 +193,7 @@ All routes are under `/v1` and need `Authorization: Bearer <token>`, except
 | GET / PUT | `/me` | read / update your profile (name, phone, photo address, `countryCode`). Includes your sign-in email and `role` (read-only) |
 | GET | `/admin/users` | ADMIN only: every user with email, phone, country, role and journey counts |
 | GET | `/admin/payments` | ADMIN only: the newest payments read from Dodo (up to 500, `truncated` says there may be more): person, amount in the smallest unit, currency, status, kind, way of paying, refund and dispute status. No card details, invoice links or customer ids. Never cached. 503 when payments are not set up, 502 when Dodo cannot be reached |
+| GET / PUT | `/admin/settings/payments` | ADMIN only: whether payments are live, who changed it and when, and which keys are missing per mode (names, never values) / switch with `{live: true or false}`. 409 `live_not_ready` while live keys are missing |
 | GET / POST | `/admin/coupons` | ADMIN only: list every discount offer (status `scheduled`, `live` or `ended`) / make one `{code, title, percentOff, startsAt, endsAt}`. Creates the Dodo discount first (first payment only, same window), then saves it; 409 for a used code, 503 when payments are not set up |
 | POST | `/admin/coupons/:id/end` | ADMIN only: end an offer now (deletes the Dodo discount first; safe to repeat) |
 | GET | `/billing/offers` | the offers valid right now (`code`, `title`, `percentOff`, `endsAt` only), never cached. For the website and, later, the app |

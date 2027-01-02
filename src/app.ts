@@ -11,6 +11,7 @@ import { noCloudinary, type Cloudinary } from './lib/cloudinary.js';
 import { noPlaces, type PlacesProvider } from './lib/places.js';
 import { noRouting, type RoutingProvider } from './lib/routing.js';
 import type { BillingConfig } from './lib/dodo.js';
+import { createPayments, onlyMode, withPaidAccess, type BillingModes } from './lib/paymentMode.js';
 import type { RatesProvider } from './lib/rates.js';
 import { noNearbyServices, type NearbyServicesProvider } from './lib/nearbyServices.js';
 import { setLandmarkSource } from './lib/landmarks.js';
@@ -39,7 +40,7 @@ import { whatsappRoutes } from './routes/whatsapp.js';
 import { internalRoutes } from './routes/internal.js';
 
 export function createApp(
-  db: Db,
+  store: Db,
   config: Pick<Config, 'CORS_ORIGINS' | 'ENABLE_DEV_ROUTES' | 'DB_DRIVER'> &
     Partial<Pick<Config, 'REQUIRE_2FA' | 'WATCH_BASE_URL' | 'SITE_URL' | 'NODE_ENV' | 'WHATSAPP_APP_SECRET' | 'WHATSAPP_VERIFY_TOKEN'>> & {
       CRON_SECRET?: string;
@@ -48,12 +49,16 @@ export function createApp(
   places: PlacesProvider = noPlaces,
   photos: Cloudinary = noCloudinary,
   routing: RoutingProvider = noRouting,
-  billing: BillingConfig | null = null,
+  /** The Dodo settings of both modes, or of the only one there is. */
+  billing: BillingModes | BillingConfig | null = null,
   rates?: RatesProvider,
   extras: { wiki?: WikiProvider; nearby?: NearbyServicesProvider; sms?: SmsVerifier } = {},
 ): Express {
   // The wiki lookup is shared with the "passing near" notifications (FR-NOT-18), which run outside a request too.
   setLandmarkSource(extras.wiki ?? null);
+  const payments = createPayments(store, billing && 'untagged' in billing ? billing : onlyMode(billing));
+  // Everything below asks this one who has paid, so a test payment gives nothing while payments are live.
+  const db = withPaidAccess(store, payments);
   const app = express();
   app.disable('x-powered-by');
   // Behind a proxy (Cloud Run, which sets K_SERVICE, Vercel, Render...) the real client address is in
@@ -70,9 +75,10 @@ export function createApp(
   // The watch page runs on the website and calls this API from the browser.
   origins.push(...siteOrigins(config));
   // The website calls the checkout from the browser, so its address is always allowed.
-  if (billing) {
+  const siteUrl = payments.all()[0]?.siteUrl;
+  if (siteUrl) {
     // With and without "www.", so either address of the website can start a payment.
-    const site = new URL(billing.siteUrl);
+    const site = new URL(siteUrl);
     origins.push(site.origin);
     const other = site.hostname.startsWith('www.') ? site.hostname.slice(4) : `www.${site.hostname}`;
     origins.push(`${site.protocol}//${other}${site.port ? `:${site.port}` : ''}`);
@@ -113,7 +119,7 @@ export function createApp(
   app.use('/v1', trackRoutes(db, places));
   // Plans, the website's checkout and Dodo's webhook are public; the routes that need a
   // sign-in say so themselves. It must come before the routers that require one for everything.
-  app.use('/v1', billingRoutes(db, billing, rates));
+  app.use('/v1', billingRoutes(db, store, payments, rates));
   // Meta's WhatsApp webhook: public, checked by its own verify token and signature.
   app.use('/v1', whatsappRoutes(db, { verifyToken: config.WHATSAPP_VERIFY_TOKEN, appSecret: config.WHATSAPP_APP_SECRET }));
   // The SMS code after sign-in. Before every router that needs a confirmed sign-in, so it is reachable without one.
@@ -121,7 +127,7 @@ export function createApp(
   app.use('/v1', profileRoutes(db, photos));
   app.use('/v1', replyRoutes(db));
   app.use('/v1', mealRoutes(db, { photos }));
-  app.use('/v1', adminRoutes(db, billing));
+  app.use('/v1', adminRoutes(db, payments));
   app.use('/v1', contactRoutes(db, { devRoutes: config.ENABLE_DEV_ROUTES === 'true', mailer }));
   app.use('/v1', invitationRoutes(db));
   app.use('/v1', householdRoutes(db));
