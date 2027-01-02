@@ -11,56 +11,86 @@ import { noopMailer, resendMailer } from './lib/mailer.js';
 import { googlePlaces, noPlaces, type PlacesProvider } from './lib/places.js';
 import type { BillingConfig } from './lib/dodo.js';
 import { errorText, logError, logInfo } from './lib/log.js';
+import type { BillingModes } from './lib/paymentMode.js';
 import { fcmSender, setPushSender } from './lib/push.js';
 import { upstash } from './lib/redis.js';
 import { googleRouting, noRouting } from './lib/routing.js';
 import { metaWhatsApp, setWhatsAppSender } from './lib/whatsapp.js';
 import { googleNearbyServices, noNearbyServices } from './lib/nearbyServices.js';
 import { wikipedia } from './lib/wiki.js';
+import type { PaymentMode } from './types.js';
 import { noSmsVerifier, parseTestNumbers, twilioVerify, withTestNumbers, type SmsVerifier } from './lib/smsVerify.js';
 
-/** Dodo Payments settings, or null when billing is not fully set up (paid plans then say "not open yet"). */
-export function billingFrom(config: Config): BillingConfig | null {
-  const {
-    SITE_URL: siteUrl,
-    DODO_API_KEY: apiKey,
-    DODO_WEBHOOK_SECRET: webhookSecret,
-    DODO_PRODUCT_PLUS_MONTHLY: monthly,
-    DODO_PRODUCT_PLUS_6_MONTHS: sixMonths,
-    DODO_PRODUCT_PLUS_YEARLY: yearly,
-  } = config;
-  const passProducts = parsePassProducts(config.DODO_PASS_PRODUCTS);
-  const sellsPasses = Object.keys(passProducts).length > 0;
-  const sellsPlus = !!monthly && !!sixMonths && !!yearly;
-  if (!siteUrl || !apiKey || !webhookSecret || (!sellsPlus && !sellsPasses)) {
-    logInfo('[billing] off: set SITE_URL, DODO_API_KEY, DODO_WEBHOOK_SECRET and DODO_PASS_PRODUCTS (or the three DODO_PRODUCT_PLUS_* ids) to turn paid plans on');
-    return null;
-  }
-  logInfo(`[billing] on (${config.DODO_MODE} mode)${sellsPasses ? `, journey passes: ${Object.keys(passProducts).length} products` : ''}`);
-  if (config.NODE_ENV === 'production' && config.DODO_MODE === 'test') {
-    logInfo('[billing] warning: Dodo is in TEST mode on a production server. Real customers cannot pay until DODO_MODE=live with live keys.');
-  }
-  const familyYearly = config.DODO_PRODUCT_FAMILY_YEARLY;
+type DodoName = 'API_KEY' | 'WEBHOOK_SECRET' | 'PRODUCT_PLUS_MONTHLY' | 'PRODUCT_PLUS_6_MONTHS' | 'PRODUCT_PLUS_YEARLY' | 'PRODUCT_FAMILY_YEARLY' | 'PASS_PRODUCTS';
+
+/** The Dodo settings of one mode, and what is missing from them. */
+function billingFrom(config: Config, mode: PaymentMode): { cfg: BillingConfig | null; missing: string[] } {
+  const prefix = mode === 'live' ? 'DODO_LIVE_' : 'DODO_TEST_';
+  // The older names (DODO_API_KEY) always mean test mode. Live keys are only ever read from DODO_LIVE_*.
+  const get = (name: DodoName): string | undefined =>
+    config[`${prefix}${name}`]?.trim() || (mode === 'test' ? config[`DODO_${name}`]?.trim() : undefined) || undefined;
+
+  const missing: string[] = [];
+  const siteUrl = config.SITE_URL;
+  const apiKey = get('API_KEY');
+  const webhookSecret = get('WEBHOOK_SECRET');
+  const [monthly, sixMonths, yearly, familyYearly] = [get('PRODUCT_PLUS_MONTHLY'), get('PRODUCT_PLUS_6_MONTHS'), get('PRODUCT_PLUS_YEARLY'), get('PRODUCT_FAMILY_YEARLY')];
+  const passProducts = parsePassProducts(get('PASS_PRODUCTS'), `${prefix}PASS_PRODUCTS`);
+  if (!siteUrl) missing.push('SITE_URL');
+  if (!apiKey) missing.push(`${prefix}API_KEY`);
+  if (!webhookSecret) missing.push(`${prefix}WEBHOOK_SECRET`);
+  // Subscriptions are no longer sold, so journey passes alone are enough.
+  if (Object.keys(passProducts).length === 0 && !(monthly && sixMonths && yearly)) missing.push(`${prefix}PASS_PRODUCTS`);
+  if (!siteUrl || !apiKey || !webhookSecret || missing.length > 0) return { cfg: null, missing };
   return {
-    apiKey,
-    webhookSecret,
-    mode: config.DODO_MODE,
-    // Subscriptions are no longer sold. Without their ids those plans say "not open yet".
-    products: { monthly: monthly ?? '', sixMonths: sixMonths ?? '', yearly: yearly ?? '', ...(familyYearly ? { familyYearly } : {}) },
-    passProducts,
-    siteUrl: siteUrl.replace(/\/+$/, ''),
+    cfg: {
+      apiKey,
+      webhookSecret,
+      mode,
+      // Without their ids those plans say "not open yet".
+      products: { monthly: monthly ?? '', sixMonths: sixMonths ?? '', yearly: yearly ?? '', ...(familyYearly ? { familyYearly } : {}) },
+      passProducts,
+      siteUrl: siteUrl.replace(/\/+$/, ''),
+    },
+    missing,
   };
 }
 
-/** The product ids in DODO_PASS_PRODUCTS. A value that is not a JSON object of strings counts as none. */
-function parsePassProducts(raw: string | undefined): Record<string, string> {
+/** The Dodo Payments settings of both modes. Which one is used is a setting in the database (see lib/paymentMode.ts). */
+export function billingModesFrom(config: Config): BillingModes {
+  const test = billingFrom(config, 'test');
+  const live = billingFrom(config, 'live');
+  if (test.cfg && live.cfg) {
+    // The webhook secret tells a test payment from a real one, so the two must never be the same.
+    const same = [
+      ...(test.cfg.webhookSecret === live.cfg.webhookSecret ? ['DODO_LIVE_WEBHOOK_SECRET (it is the same as the test one)'] : []),
+      ...(test.cfg.apiKey === live.cfg.apiKey ? ['DODO_LIVE_API_KEY (it is the same as the test one)'] : []),
+    ];
+    if (same.length > 0) {
+      live.cfg = null;
+      live.missing.push(...same);
+    } else {
+      // What can be bought in test mode should be there in live too, or customers would find it closed.
+      const gaps = Object.keys(test.cfg.passProducts ?? {}).filter((k) => !live.cfg?.passProducts?.[k]);
+      if (gaps.length > 0) live.missing.push(`DODO_LIVE_PASS_PRODUCTS (no product for ${gaps.join(', ')})`);
+      if (test.cfg.products.familyYearly && !live.cfg.products.familyYearly) live.missing.push('DODO_LIVE_PRODUCT_FAMILY_YEARLY');
+    }
+  }
+  for (const [mode, m] of [['test', test], ['live', live]] as const) {
+    logInfo(`[billing] ${mode} keys: ${m.missing.length === 0 ? 'ready' : `${m.cfg ? 'not complete' : 'off'}, missing ${m.missing.join(', ')}`}`);
+  }
+  return { test: test.cfg, live: live.cfg, missing: { test: test.missing, live: live.missing }, untagged: 'test' };
+}
+
+/** The product ids in a *_PASS_PRODUCTS variable. A value that is not a JSON object of strings counts as none. */
+function parsePassProducts(raw: string | undefined, name: string): Record<string, string> {
   if (!raw) return {};
   try {
     const v = JSON.parse(raw) as unknown;
     if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
     return Object.fromEntries(Object.entries(v).filter(([, id]) => typeof id === 'string' && id.length > 0)) as Record<string, string>;
   } catch {
-    logError('[billing] DODO_PASS_PRODUCTS is not valid JSON, so journey passes are off');
+    logError(`[billing] ${name} is not valid JSON, so journey passes are off`);
     return {};
   }
 }
@@ -135,5 +165,5 @@ export function createFromEnv(): { app: Express; db: Db; config: Config; places:
   const nearby = config.GOOGLE_PLACES_API_KEY ? googleNearbyServices(config.GOOGLE_PLACES_API_KEY) : noNearbyServices;
   const extras = { wiki: wikipedia(), nearby, sms: smsFrom(config) };
 
-  return { app: createApp(db, config, mailer, places, photos, routing, billingFrom(config), undefined, extras), db, config, places };
+  return { app: createApp(db, config, mailer, places, photos, routing, billingModesFrom(config), undefined, extras), db, config, places };
 }

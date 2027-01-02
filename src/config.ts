@@ -47,9 +47,14 @@ const schema = z
     FIREBASE_SERVICE_ACCOUNT: z.string().optional(),
     /** The Arrivo website, where people pay for Arrivo Plus (no trailing slash). Needed for billing. */
     SITE_URL: z.string().url().optional(),
-    /** Dodo Payments. Billing is on only when all of these are set. */
+    /**
+     * Dodo Payments. Whether payments are live or test is NOT set here: it is `system_setting.live_payments` in the
+     * database, changed in the admin settings. Each mode has its own keys and product ids.
+     *
+     * The names without TEST or LIVE are the older ones and always mean test mode, so a server set up before
+     * this keeps working.
+     */
     DODO_API_KEY: z.string().optional(),
-    DODO_MODE: z.enum(['test', 'live']).default('test'),
     DODO_WEBHOOK_SECRET: z.string().optional(),
     DODO_PRODUCT_PLUS_MONTHLY: z.string().optional(),
     DODO_PRODUCT_PLUS_6_MONTHS: z.string().optional(),
@@ -62,6 +67,21 @@ const schema = z
      * Use one unique product per group:months:journeys at the full pack price, quantity 1.
      */
     DODO_PASS_PRODUCTS: z.string().optional(),
+    /** The same for each mode by name. These win over the ones above. */
+    DODO_TEST_API_KEY: z.string().optional(),
+    DODO_TEST_WEBHOOK_SECRET: z.string().optional(),
+    DODO_TEST_PRODUCT_PLUS_MONTHLY: z.string().optional(),
+    DODO_TEST_PRODUCT_PLUS_6_MONTHS: z.string().optional(),
+    DODO_TEST_PRODUCT_PLUS_YEARLY: z.string().optional(),
+    DODO_TEST_PRODUCT_FAMILY_YEARLY: z.string().optional(),
+    DODO_TEST_PASS_PRODUCTS: z.string().optional(),
+    DODO_LIVE_API_KEY: z.string().optional(),
+    DODO_LIVE_WEBHOOK_SECRET: z.string().optional(),
+    DODO_LIVE_PRODUCT_PLUS_MONTHLY: z.string().optional(),
+    DODO_LIVE_PRODUCT_PLUS_6_MONTHS: z.string().optional(),
+    DODO_LIVE_PRODUCT_PLUS_YEARLY: z.string().optional(),
+    DODO_LIVE_PRODUCT_FAMILY_YEARLY: z.string().optional(),
+    DODO_LIVE_PASS_PRODUCTS: z.string().optional(),
     MAIL_FROM: z.string().default('Arrivo <invites@tryarrivo.com>'),
     /**
      * WhatsApp Business Platform (Cloud API). Sending is on only when the token, the phone number id and the

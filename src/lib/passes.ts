@@ -156,6 +156,7 @@ export async function applyPassPayment(
     journeys,
     amountCents: paid,
     paymentId,
+    paymentMode: cfg.mode,
     startsAt: now.toISOString(),
     expiresAt: addMonths(now, months).toISOString(),
   });

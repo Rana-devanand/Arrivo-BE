@@ -5,16 +5,17 @@ import type { Db } from '../db/types.js';
 import { MAX_COUPON_DAYS, couponView } from '../domain/coupons.js';
 import { MEAL_WINDOWS, localClock } from '../domain/meals.js';
 import { clip } from '../lib/wiki.js';
-import { createDiscount, deleteDiscount, listPayments, type BillingConfig } from '../lib/dodo.js';
+import { createDiscount, deleteDiscount, listPayments } from '../lib/dodo.js';
 import { AppError, badRequest, conflict, forbidden, notFound } from '../lib/errors.js';
 import { errorText, logError, logInfo } from '../lib/log.js';
 import { deliverPlaceAlert, getLandmarkSource } from '../lib/landmarks.js';
 import { deliverMealQuestion } from '../lib/meals.js';
 import { notifyFollowers, notifyUser } from '../lib/notify.js';
+import type { Payments } from '../lib/paymentMode.js';
 import { getPushSender, tokenTag } from '../lib/push.js';
 import { requireAuth, userOf } from '../middleware/auth.js';
 import { parse } from '../middleware/errors.js';
-import type { AdminNotificationRow, Journey } from '../types.js';
+import type { AdminNotificationRow, Journey, SystemSetting } from '../types.js';
 
 /**
  * Only profiles with user_role = ADMIN. The role is read from the database on every
@@ -108,7 +109,10 @@ const pushTestSchema = z
   })
   .refine((v) => Boolean(v.userId) !== Boolean(v.token), { message: 'Choose a person or paste a token, not both.' });
 
-export function adminRoutes(db: Db, billing: BillingConfig | null = null): Router {
+/** True: real money. False: Dodo test mode. */
+const paymentSettingSchema = z.object({ live: z.boolean() });
+
+export function adminRoutes(db: Db, payments: Payments): Router {
   const r = Router();
   r.use('/admin', requireAuth(db), requireAdmin(db));
 
@@ -157,9 +161,45 @@ export function adminRoutes(db: Db, billing: BillingConfig | null = null): Route
    * is the record of what was charged. Only what the Revenue screen shows: no card details, invoice links or ids.
    */
   r.get('/admin/payments', async (_req, res) => {
+    const billing = await payments.onSale();
     if (!billing) throw new AppError(503, 'billing_unavailable', 'Payments are not set up on this server.');
     res.set('Cache-Control', 'no-store');
-    res.json(await listPayments(billing));
+    res.json({ mode: billing.mode, ...(await listPayments(billing)) });
+  });
+
+  /** What the settings screens show: the mode, who changed it, and whether each mode has its keys. Never a key. */
+  async function paymentSettingView(s: SystemSetting) {
+    const state = (mode: 'test' | 'live') => ({ ready: payments.modes.missing[mode].length === 0, missing: payments.modes.missing[mode] });
+    return {
+      live: s.livePayments,
+      updatedAt: s.updatedAt,
+      updatedBy: s.updatedBy ? { id: s.updatedBy, name: await db.getDisplayName(s.updatedBy) } : null,
+      testKeys: state('test'),
+      liveKeys: state('live'),
+    };
+  }
+
+  /** Whether payments are live or test. Read from the database every time. */
+  r.get('/admin/settings/payments', async (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.json(await paymentSettingView(await payments.setting()));
+  });
+
+  /**
+   * Switches new payments between live and test. Live needs all its keys on the server. Going back to test is always
+   * allowed, because it stops real charges. Payments and subscriptions already made stay in the mode they were made in.
+   */
+  r.put('/admin/settings/payments', async (req, res) => {
+    const { live } = parse(paymentSettingSchema, req.body);
+    const missing = payments.modes.missing.live;
+    if (live && missing.length > 0) {
+      throw new AppError(409, 'live_not_ready', `Live payments cannot be turned on yet. Missing on the server: ${missing.join(', ')}.`);
+    }
+    const admin = userOf(req).id;
+    const saved = await payments.save(live, admin);
+    logInfo(`[billing] payments set to ${live ? 'LIVE' : 'TEST'} admin=${admin}`);
+    res.set('Cache-Control', 'no-store');
+    res.json(await paymentSettingView(saved));
   });
 
   /** Per user: how many journeys, and per journey how many notifications went out and from where. */
@@ -206,7 +246,7 @@ export function adminRoutes(db: Db, billing: BillingConfig | null = null): Route
   /** Every discount offer, newest first, with where it stands now. */
   r.get('/admin/coupons', async (_req, res) => {
     const now = new Date();
-    res.json({ coupons: (await db.listCoupons()).map((c) => couponView(c, now)) });
+    res.json({ coupons: (await db.listCoupons()).map((c) => couponView(c, now, payments.modeOf(c))) });
   });
 
   /**
@@ -223,8 +263,15 @@ export function adminRoutes(db: Db, billing: BillingConfig | null = null): Route
     if (endsAt.getTime() - startsAt.getTime() > MAX_COUPON_DAYS * DAY_MS) {
       throw badRequest(`An offer can run for ${MAX_COUPON_DAYS} days at most.`);
     }
-    if (!billing) throw new AppError(503, 'billing_unavailable', 'Payments are not set up, so offers cannot be made yet.');
-    if (await db.getCouponByCode(body.code)) throw conflict('That code is already used. Pick another.');
+    const billing = await payments.forNewPayment().catch((e: unknown) => {
+      if (payments.all().length > 0) throw e;
+      throw new AppError(503, 'billing_unavailable', 'Payments are not set up, so offers cannot be made yet.');
+    });
+    const used = await db.getCouponByCode(body.code);
+    if (used) {
+      const where = payments.modeOf(used) === billing.mode ? '' : ` by an offer made in ${payments.modeOf(used)} mode`;
+      throw conflict(`That code is already used${where}. Pick another.`);
+    }
 
     const dodoDiscountId = await createDiscount(billing, {
       code: body.code,
@@ -242,9 +289,10 @@ export function adminRoutes(db: Db, billing: BillingConfig | null = null): Route
         endsAt: endsAt.toISOString(),
         dodoDiscountId,
         active: true,
+        paymentMode: billing.mode,
         createdBy: userOf(req).id,
       });
-      res.status(201).json(couponView(coupon, now));
+      res.status(201).json(couponView(coupon, now, billing.mode));
     } catch (e) {
       // Do not leave a working discount in Dodo that this dashboard knows nothing about.
       await deleteDiscount(billing, dodoDiscountId).catch(() => undefined);
@@ -258,15 +306,17 @@ export function adminRoutes(db: Db, billing: BillingConfig | null = null): Route
     if (!coupon) throw notFound('Offer not found');
     if (coupon.active) {
       if (coupon.dodoDiscountId) {
+        // Ended where it was made, whichever mode is on now.
+        const billing = payments.modes[payments.modeOf(coupon)];
         if (!billing) throw new AppError(503, 'billing_unavailable', 'Payments are not set up, so this offer cannot be ended here.');
         await deleteDiscount(billing, coupon.dodoDiscountId);
       }
       const ended = await db.endCoupon(coupon.id);
       if (!ended) throw notFound('Offer not found');
-      res.json(couponView(ended, new Date()));
+      res.json(couponView(ended, new Date(), payments.modeOf(ended)));
       return;
     }
-    res.json(couponView(coupon, new Date()));
+    res.json(couponView(coupon, new Date(), payments.modeOf(coupon)));
   });
 
   /** The phones a person has registered for push: which kind and when last seen. Never the token. */

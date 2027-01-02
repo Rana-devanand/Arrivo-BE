@@ -40,6 +40,18 @@ export interface FamilyMember {
 
 export type SubscriptionStatus = 'active' | 'past_due' | 'on_hold' | 'cancelled' | 'expired' | 'failed';
 
+/** Dodo Payments in test mode (no real money) or live. */
+export type PaymentMode = 'test' | 'live';
+
+/** The one row of `system_setting`. */
+export interface SystemSetting {
+  /** True: new payments use real money. False: Dodo test mode. */
+  livePayments: boolean;
+  updatedAt: string;
+  /** The admin who changed it. Null when it was changed by hand in Supabase, or never. */
+  updatedBy: string | null;
+}
+
 /** What we know about someone's paid plan. No subscription means Arrivo Free. */
 export interface Subscription {
   userId: string;
@@ -53,6 +65,8 @@ export interface Subscription {
   lastEventAt: string;
   /** Which product was bought; `familyYearly` is Arrivo Plus Family. Null when not known. */
   planKey?: PlanKey | null;
+  /** The Dodo mode it was bought in. Null for rows from before this was saved. */
+  paymentMode?: PaymentMode | null;
 }
 
 /** A short-lived pass from the app to the website, naming who is paying. Only its hash is stored. */
@@ -79,6 +93,8 @@ export interface Coupon {
   dodoDiscountId: string | null;
   /** False once an admin ended it early. */
   active: boolean;
+  /** The Dodo mode the discount exists in. Null for offers from before this was saved. */
+  paymentMode?: PaymentMode | null;
   createdAt: string;
 }
 
@@ -320,6 +336,8 @@ export interface JourneyPass {
   amountCents: number;
   /** Dodo's payment id: one payment makes one pass, however many times the webhook arrives. */
   paymentId: string;
+  /** The Dodo mode it was paid in. Null for passes from before this was saved. */
+  paymentMode?: PaymentMode | null;
   startsAt: string;
   expiresAt: string;
   createdAt: string;

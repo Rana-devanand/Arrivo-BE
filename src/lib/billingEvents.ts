@@ -1,6 +1,6 @@
 import { PLAN_MONTHS } from '../domain/plans.js';
 import type { Db } from '../db/types.js';
-import type { PlanKey, Subscription, SubscriptionStatus } from '../types.js';
+import type { PaymentMode, PlanKey, Subscription, SubscriptionStatus } from '../types.js';
 import { planKeyOfProduct, type BillingConfig } from './dodo.js';
 import { logInfo } from './log.js';
 
@@ -72,8 +72,10 @@ export type EventResult = 'applied' | 'ignored' | 'stale' | 'unmatched';
  *
  * Who it belongs to, in order: our own `user_id` in the metadata, a subscription we
  * already know by its Dodo id, the newest checkout started with that email.
+ *
+ * [cfg] is the mode whose secret signed the event. [untagged] is the mode of a row saved before modes were.
  */
-export async function applyDodoEvent(db: Db, cfg: BillingConfig, event: DodoEvent, nowMs = Date.now()): Promise<EventResult> {
+export async function applyDodoEvent(db: Db, cfg: BillingConfig, event: DodoEvent, nowMs = Date.now(), untagged: PaymentMode = cfg.mode): Promise<EventResult> {
   const type = event.type ?? '';
   const data = event.data ?? {};
   if (!type.startsWith('subscription.')) return 'ignored';
@@ -99,7 +101,14 @@ export async function applyDodoEvent(db: Db, cfg: BillingConfig, event: DodoEven
   const status = statusForEvent(type, data);
   if (!status) return 'ignored';
 
-  const existing = known ?? (await db.getSubscription(userId));
+  const saved = known ?? (await db.getSubscription(userId));
+  const sameMode = !!saved && (saved.paymentMode ?? untagged) === cfg.mode;
+  // A person has one subscription row. A real one is never replaced by a test one; a test one gives way to a real one.
+  if (saved && !sameMode && cfg.mode === 'test') {
+    logInfo(`[billing] test ${type} ignored: this person has a live subscription`);
+    return 'ignored';
+  }
+  const existing = sameMode ? saved : null;
   const eventAt = iso(event.timestamp) ?? new Date(nowMs).toISOString();
   if (existing && Date.parse(existing.lastEventAt) > Date.parse(eventAt)) return 'stale';
 
@@ -123,6 +132,7 @@ export async function applyDodoEvent(db: Db, cfg: BillingConfig, event: DodoEven
     lastEventAt: eventAt,
     // Which product (Plus or Plus Family) decides whether members get Plus too.
     planKey: planKey ?? existing?.planKey ?? null,
+    paymentMode: cfg.mode,
   };
   await db.upsertSubscription(next);
   logInfo(`[billing] ${type} applied status=${status} interval=${next.intervalMonths ?? '-'}`);

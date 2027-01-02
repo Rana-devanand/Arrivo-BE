@@ -18,6 +18,7 @@ import type {
   Household,
   PlanKey,
   Subscription,
+  SystemSetting,
   Contact,
   ContactStatus,
   FollowedJourney,
@@ -693,6 +694,17 @@ export class MemoryDb implements Db {
   coupons = new Map<string, Coupon>();
   checkouts: { userId: string; email: string; planKey: PlanKey; sessionId: string | null; at: string }[] = [];
   households = new Map<string, Household>();
+
+  systemSetting: SystemSetting | null = { livePayments: false, updatedAt: new Date().toISOString(), updatedBy: null };
+
+  async getSystemSetting(): Promise<SystemSetting | null> {
+    return this.systemSetting && { ...this.systemSetting };
+  }
+
+  async setLivePayments(live: boolean, adminId: string): Promise<SystemSetting> {
+    this.systemSetting = { livePayments: live, updatedAt: new Date().toISOString(), updatedBy: adminId };
+    return { ...this.systemSetting };
+  }
 
   async getSubscription(userId: string): Promise<Subscription | null> {
     return this.subscriptions.get(userId) ?? null;

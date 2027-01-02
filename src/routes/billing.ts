@@ -42,6 +42,7 @@ import {
 } from '../lib/dodo.js';
 import { AppError, badRequest, conflict, gone, notFound } from '../lib/errors.js';
 import { logError } from '../lib/log.js';
+import { notSetUp, type Payments } from '../lib/paymentMode.js';
 import { createRatesProvider, type RatesProvider } from '../lib/rates.js';
 import { requireAuth, userOf } from '../middleware/auth.js';
 import { parse } from '../middleware/errors.js';
@@ -75,9 +76,6 @@ const checkoutSchema = z.object({
 /** A pass from the app to the website lasts this long. */
 const TICKET_MINUTES = 30;
 
-const notSetUp = () =>
-  new AppError(503, 'billing_unavailable', 'Paid plans are not open yet. Please check back soon.');
-
 /** The request body exactly as it arrived, kept by the JSON parser (see app.ts) for webhook signatures. */
 export type WithRawBody = Request & { rawBody?: Buffer };
 
@@ -87,18 +85,20 @@ export type WithRawBody = Request & { rawBody?: Buffer };
  *  2. the website turns the ticket into a Dodo checkout (POST /billing/checkout) and sends
  *     the person there to pay;
  *  3. Dodo tells us the result (POST /billing/webhook) and the plan switches on.
+ * Steps 1 and 2 use the mode that is on at that moment. Step 3 uses the mode the payment was made in.
  */
 export function billingRoutes(
   db: Db,
-  billing: BillingConfig | null,
+  /** Every subscription, also the test ones [db] hides while payments are live. */
+  store: Db,
+  payments: Payments,
   rates: RatesProvider = createRatesProvider(),
 ): Router {
   const r = Router();
   const auth = requireAuth(db);
 
   /** Whether this person may start paying for [plan] now. Returns the email the payment is made with. */
-  async function assertCanSubscribe(user: Pick<AuthUser, 'id' | 'email'>, plan: z.infer<typeof planKey>): Promise<string> {
-    if (!billing) throw notSetUp();
+  async function assertCanSubscribe(billing: BillingConfig, user: Pick<AuthUser, 'id' | 'email'>, plan: z.infer<typeof planKey>): Promise<string> {
     if (!user.email) throw badRequest('Your account has no email address. Add one to subscribe.');
     if (plan === FAMILY_KEY && !billing.products.familyYearly) {
       throw new AppError(503, 'billing_unavailable', 'Arrivo Plus Family is not open yet. Please check back soon.');
@@ -107,20 +107,27 @@ export function billingRoutes(
     if (current?.status === 'active' && hasPlus(current)) {
       throw conflict('You already have a paid plan. Use "Manage subscription" to change it.');
     }
+    if (billing.mode === 'test') {
+      // The one subscription row of a real customer is kept for their real subscription, even an ended one.
+      const saved = await store.getSubscription(user.id);
+      if (saved && payments.modeOf(saved) === 'live') {
+        throw conflict('This account has had a real subscription, so it cannot buy a test one. Use another account to test.');
+      }
+    }
     return user.email;
   }
 
-  /** Opens a Dodo checkout for this person and plan, and returns where they pay. */
   /** An offer only counts while it is live: checked here, and again by Dodo, which takes the money off. */
-  async function liveDiscountCode(coupon: string | undefined): Promise<string | undefined> {
+  async function liveDiscountCode(billing: BillingConfig, coupon: string | undefined): Promise<string | undefined> {
     if (!coupon) return undefined;
     const offer = await db.getCouponByCode(coupon);
-    if (!offer || !isLive(offer, new Date())) throw badRequest('This offer is not available any more.');
+    // The discount exists only in the Dodo mode it was made in.
+    if (!offer || !isLive(offer, new Date()) || payments.modeOf(offer) !== billing.mode) throw badRequest('This offer is not available any more.');
     return offer.code;
   }
 
-  async function startCheckout(userId: string, email: string, plan: z.infer<typeof planKey>, discountCode?: string): Promise<string> {
-    if (!billing) throw notSetUp();
+  /** Opens a Dodo checkout for this person and plan, and returns where they pay. */
+  async function startCheckout(billing: BillingConfig, userId: string, email: string, plan: z.infer<typeof planKey>, discountCode?: string): Promise<string> {
     const name = (await db.getDisplayName(userId)) || undefined;
     const session = await createCheckoutSession(billing, { planKey: plan, email, name, userId, discountCode });
     await db.recordCheckout({ userId, email, planKey: plan, sessionId: session.sessionId });
@@ -128,7 +135,8 @@ export function billingRoutes(
   }
 
   /** The plans and what they cost, for the app and the website. Public. */
-  r.get('/billing/plans', (_req, res) => {
+  r.get('/billing/plans', async (_req, res) => {
+    const billing = await payments.onSale();
     const monthly = PRICES_USD_CENTS.monthly;
     res.json({
       currency: 'USD',
@@ -210,11 +218,11 @@ export function billingRoutes(
     rateLimit({ windowMs: 60_000, limit: 10, standardHeaders: 'draft-7', legacyHeaders: false }),
     auth,
     async (req, res) => {
-      if (!billing) throw notSetUp();
+      const billing = await payments.forNewPayment();
       const user = userOf(req);
       const { plan, coupon } = parse(ticketSchema, req.body ?? {});
-      const email = await assertCanSubscribe(user, plan);
-      const discountCode = await liveDiscountCode(coupon);
+      const email = await assertCanSubscribe(billing, user, plan);
+      const discountCode = await liveDiscountCode(billing, coupon);
       const now = Date.now();
       await db.deleteExpiredBillingTickets(new Date(now).toISOString());
       const { token, hash } = newTicketToken();
@@ -234,14 +242,14 @@ export function billingRoutes(
     '/billing/checkout',
     rateLimit({ windowMs: 60_000, limit: 20, standardHeaders: 'draft-7', legacyHeaders: false }),
     async (req, res) => {
-      if (!billing) throw notSetUp();
+      const billing = await payments.forNewPayment();
       const body = parse(checkoutSchema, req.body);
       const ticket = await db.getBillingTicket(hashTicket(body.ticket));
       if (!ticket || ticket.expiresAt < new Date().toISOString()) {
         throw gone('This link has expired. Open Arrivo and tap Upgrade again.');
       }
       const planKey = body.plan ?? ticket.planKey;
-      res.status(201).json({ checkoutUrl: await startCheckout(ticket.userId, ticket.email, planKey, await liveDiscountCode(body.coupon)) });
+      res.status(201).json({ checkoutUrl: await startCheckout(billing, ticket.userId, ticket.email, planKey, await liveDiscountCode(billing, body.coupon)) });
     },
   );
 
@@ -255,11 +263,12 @@ export function billingRoutes(
     rateLimit({ windowMs: 60_000, limit: 10, standardHeaders: 'draft-7', legacyHeaders: false }),
     auth,
     async (req, res) => {
+      const billing = await payments.forNewPayment();
       const user = userOf(req);
       const { plan, coupon } = parse(checkoutSessionSchema, req.body ?? {});
-      const email = await assertCanSubscribe(user, plan);
-      const discountCode = await liveDiscountCode(coupon);
-      res.status(201).json({ checkoutUrl: await startCheckout(user.id, email, plan, discountCode) });
+      const email = await assertCanSubscribe(billing, user, plan);
+      const discountCode = await liveDiscountCode(billing, coupon);
+      res.status(201).json({ checkoutUrl: await startCheckout(billing, user.id, email, plan, discountCode) });
     },
   );
 
@@ -267,15 +276,18 @@ export function billingRoutes(
   r.get('/billing/offers', auth, async (_req, res) => {
     res.set('Cache-Control', 'no-store');
     const now = new Date();
-    const live = (await db.listCoupons()).filter((c) => isLive(c, now));
+    const mode = await payments.mode();
+    const live = (await db.listCoupons()).filter((c) => isLive(c, now) && payments.modeOf(c) === mode);
     res.json({ offers: live.map((c) => ({ code: c.code, title: c.title, percentOff: c.percentOff, endsAt: c.endsAt })) });
   });
 
   /** A link to Dodo's customer portal: cancel, change card, invoices. */
   r.post('/billing/portal', auth, async (req, res) => {
-    if (!billing) throw notSetUp();
-    const sub = await db.getSubscription(userOf(req).id);
+    const sub = await store.getSubscription(userOf(req).id);
     if (!sub?.dodoCustomerId) throw notFound('You have no subscription to manage.');
+    // Managed where it was bought, whichever mode is on now.
+    const billing = payments.modes[payments.modeOf(sub)];
+    if (!billing) throw notSetUp();
     res.json({ url: await createPortalLink(billing, sub.dodoCustomerId, `${billing.siteUrl}/pricing/success`) });
   });
 
@@ -283,8 +295,10 @@ export function billingRoutes(
    * Journey passes (FR-BIL-13): journeys paid for once, no renewal. The prices and sizes for the app and the website.
    * Public. A pack size and duration combination is `available` only when its Dodo product is set up.
    */
-  r.get('/billing/packs', (_req, res) => {
-    res.set('Cache-Control', 'public, max-age=300');
+  r.get('/billing/packs', async (_req, res) => {
+    const billing = await payments.onSale();
+    // Short: what is open can change when payments switch between test and live.
+    res.set('Cache-Control', 'public, max-age=30');
     const groups = (Object.keys(PASS_GROUPS) as PassGroup[]).map((key) => {
       const g = PASS_GROUPS[key];
       return {
@@ -319,8 +333,7 @@ export function billingRoutes(
   });
 
   /** Checks a choice, opens the Dodo checkout for it and returns where to pay. */
-  async function startPassCheckout(userId: string, email: string, choice: PassChoice): Promise<string> {
-    if (!billing) throw notSetUp();
+  async function startPassCheckout(billing: BillingConfig, userId: string, email: string, choice: PassChoice): Promise<string> {
     const cart = cartOf(billing, choice);
     if (!cart) throw new AppError(503, 'billing_unavailable', 'This pass is not open yet. Please check back soon.');
     const name = (await db.getDisplayName(userId)) || undefined;
@@ -340,7 +353,7 @@ export function billingRoutes(
     rateLimit({ windowMs: 60_000, limit: 10, standardHeaders: 'draft-7', legacyHeaders: false }),
     auth,
     async (req, res) => {
-      if (!billing) throw notSetUp();
+      const billing = await payments.forNewPayment();
       const user = userOf(req);
       if (!user.email) throw badRequest('Your account has no email address. Add one to buy journeys.');
       const choice = choiceOf(req.body);
@@ -355,11 +368,12 @@ export function billingRoutes(
     '/billing/pass-checkout',
     rateLimit({ windowMs: 60_000, limit: 20, standardHeaders: 'draft-7', legacyHeaders: false }),
     async (req, res) => {
-      if (!billing) throw notSetUp();
+      const billing = await payments.forNewPayment();
       const { token } = parse(passTokenSchema, req.body);
-      const pass = readPassToken(billing, token);
+      // Signed with the key of the mode that was on when the app made it.
+      const pass = payments.all().map((c) => readPassToken(c, token)).find((p) => p !== null);
       if (!pass) throw gone('This link has expired. Open Arrivo and choose your journeys again.');
-      res.status(201).json({ checkoutUrl: await startPassCheckout(pass.userId, pass.email, pass.choice), priceCents: priceOf(pass.choice) });
+      res.status(201).json({ checkoutUrl: await startPassCheckout(billing, pass.userId, pass.email, pass.choice), priceCents: priceOf(pass.choice) });
     },
   );
 
@@ -371,8 +385,8 @@ export function billingRoutes(
     '/billing/shop-ticket',
     rateLimit({ windowMs: 60_000, limit: 10, standardHeaders: 'draft-7', legacyHeaders: false }),
     auth,
-    (req, res) => {
-      if (!billing) throw notSetUp();
+    async (req, res) => {
+      const billing = await payments.forNewPayment();
       const user = userOf(req);
       if (!user.email) throw badRequest('Your account has no email address. Add one to buy journeys.');
       res.status(201).json({ url: `${billing.siteUrl}/pricing#shop=${signShopToken(billing, user.id, user.email)}`, expiresInMinutes: TICKET_MINUTES });
@@ -384,16 +398,16 @@ export function billingRoutes(
     '/billing/shop-checkout',
     rateLimit({ windowMs: 60_000, limit: 20, standardHeaders: 'draft-7', legacyHeaders: false }),
     async (req, res) => {
-      if (!billing) throw notSetUp();
+      const billing = await payments.forNewPayment();
       const { token, kind } = parse(shopCheckoutSchema, req.body);
-      const buyer = readShopToken(billing, token);
+      const buyer = payments.all().map((c) => readShopToken(c, token)).find((b) => b !== null);
       if (!buyer) throw gone('This link has expired. Open Arrivo and tap "Continue to website" again.');
       if (kind === 'family') {
-        const email = await assertCanSubscribe({ id: buyer.userId, email: buyer.email }, FAMILY_KEY);
-        res.status(201).json({ checkoutUrl: await startCheckout(buyer.userId, email, FAMILY_KEY) });
+        const email = await assertCanSubscribe(billing, { id: buyer.userId, email: buyer.email }, FAMILY_KEY);
+        res.status(201).json({ checkoutUrl: await startCheckout(billing, buyer.userId, email, FAMILY_KEY) });
         return;
       }
-      res.status(201).json({ checkoutUrl: await startPassCheckout(buyer.userId, buyer.email, choiceOf(req.body)) });
+      res.status(201).json({ checkoutUrl: await startPassCheckout(billing, buyer.userId, buyer.email, choiceOf(req.body)) });
     },
   );
 
@@ -403,35 +417,37 @@ export function billingRoutes(
     rateLimit({ windowMs: 60_000, limit: 10, standardHeaders: 'draft-7', legacyHeaders: false }),
     auth,
     async (req, res) => {
+      const billing = await payments.forNewPayment();
       const user = userOf(req);
       if (!user.email) throw badRequest('Your account has no email address. Add one to buy journeys.');
-      res.status(201).json({ checkoutUrl: await startPassCheckout(user.id, user.email, choiceOf(req.body)) });
+      res.status(201).json({ checkoutUrl: await startPassCheckout(billing, user.id, user.email, choiceOf(req.body)) });
     },
   );
 
-  /** Step 3: Dodo's report of what happened. Signed; anything unsigned is refused. */
+  /**
+   * Step 3: Dodo's report of what happened. Signed; anything unsigned is refused. Both modes report here, whichever
+   * is on: each has its own secret, so the secret that fits says whether real money was paid.
+   */
   r.post('/billing/webhook', async (req, res) => {
-    if (!billing) throw notSetUp();
+    if (payments.all().length === 0) throw notSetUp();
     const raw = (req as WithRawBody).rawBody;
     const h = req.headers;
-    const ok =
-      !!raw &&
-      verifyWebhook(
-        raw,
-        {
-          id: h['webhook-id'] as string | undefined,
-          timestamp: h['webhook-timestamp'] as string | undefined,
-          signature: h['webhook-signature'] as string | undefined,
-        },
-        billing.webhookSecret,
-      );
-    if (!ok) {
+    const signature = {
+      id: h['webhook-id'] as string | undefined,
+      timestamp: h['webhook-timestamp'] as string | undefined,
+      signature: h['webhook-signature'] as string | undefined,
+    };
+    const billing = raw && payments.all().find((c) => verifyWebhook(raw, signature, c.webhookSecret));
+    if (!billing) {
       logError('[billing] webhook refused: bad or missing signature');
       throw new AppError(401, 'unauthorized', 'Invalid signature');
     }
     const event = req.body as DodoEvent;
     // A payment for journeys makes a pass; everything else (subscription events) works as before.
-    const result = event.type === 'payment.succeeded' ? await applyPassPayment(db, billing, event) : await applyDodoEvent(db, billing, event);
+    const result =
+      event.type === 'payment.succeeded'
+        ? await applyPassPayment(store, billing, event)
+        : await applyDodoEvent(store, billing, event, Date.now(), payments.modes.untagged);
     // A 2xx tells Dodo not to retry. An event we cannot place is logged, not retried forever.
     res.status(200).json({ received: true, result });
   });

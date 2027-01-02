@@ -1,4 +1,4 @@
-import type { Coupon } from '../types.js';
+import type { Coupon, PaymentMode } from '../types.js';
 
 export type CouponStatus = 'scheduled' | 'live' | 'ended';
 
@@ -17,7 +17,7 @@ export const isLive = (c: Pick<Coupon, 'startsAt' | 'endsAt' | 'active'>, now: D
 export const MAX_COUPON_DAYS = 366;
 
 /** What the admin screen sees of an offer. */
-export function couponView(c: Coupon, now: Date) {
+export function couponView(c: Coupon, now: Date, paymentMode: PaymentMode) {
   return {
     id: c.id,
     code: c.code,
@@ -27,5 +27,6 @@ export function couponView(c: Coupon, now: Date) {
     endsAt: c.endsAt,
     status: couponStatus(c, now),
     createdAt: c.createdAt,
+    paymentMode,
   };
 }
