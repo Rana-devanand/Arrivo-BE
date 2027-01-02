@@ -1213,6 +1213,36 @@ describe('background tracking and contact photos', () => {
     expect((await send(journey.trackToken)).status).toBe(410);
   });
 
+  it('shows contacts the new route, never while paused, and keeps the plan for the detour check', async () => {
+    const { encodePolyline } = await import('../src/lib/polyline.js');
+    const made = await api.post('/v1/contacts').set(A).send({ name: 'Bob', email: 'bob@example.test' });
+    await api.post(`/v1/invitations/${made.body.inviteCode}/accept`).set(B);
+    const plan = encodePolyline([{ lat: 30, lng: 76 }, { lat: 30, lng: 76.2 }]);
+    const next = encodePolyline([{ lat: 30.1, lng: 76.1 }, { lat: 30, lng: 76.2 }]);
+    const body = { destinationName: 'Home', expectedArrival: inMinutes(30), contactIds: [made.body.id], routePolyline: plan, createWatchLink: true };
+    const j = (await api.post('/v1/journeys').set(A).send(body)).body;
+    const send = (polyline: string, token = j.trackToken) => api.post(`/v1/track/${token}/route`).send({ polyline });
+    const seen = async () => [
+      (await api.get('/v1/following').set(B)).body.items[0].routePolyline,
+      (await api.get(`/v1/watch/${j.watch.token}`)).body.routePolyline,
+    ];
+    expect(await seen()).toEqual([plan, plan]);
+
+    await api.post(`/v1/track/${j.trackToken}/sharing`).send({ paused: true });
+    expect((await send(next)).status).toBe(409);
+    expect(await seen()).toEqual([plan, plan]);
+
+    await api.post(`/v1/track/${j.trackToken}/sharing`).send({ paused: false });
+    expect((await send('?')).status).toBe(400);
+    expect((await send(next, 'x'.repeat(32))).status).toBe(404);
+    expect((await send(next)).status).toBe(200);
+    expect(await seen()).toEqual([next, next]);
+    expect((await api.get('/v1/journeys/active').set(A)).body).toMatchObject({ routePolyline: plan, liveRoutePolyline: next });
+
+    await api.post(`/v1/journeys/${j.id}/complete`).set(A);
+    expect((await send(next)).status).toBe(410);
+  });
+
   it('shows each contact\'s profile photo once they have one', async () => {
     const photos = {
       enabled: true,

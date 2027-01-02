@@ -186,6 +186,7 @@ const toJourney = (r: Row, contactIds: string[]): Journey => ({
   originLat: r.origin_lat ?? null,
   originLng: r.origin_lng ?? null,
   routePolyline: r.route_polyline ?? null,
+  liveRoutePolyline: r.live_route_polyline ?? null,
   routeSteps: r.route_steps ?? null,
   vehicleImageUrl: r.vehicle_image_url ?? null,
   destinationImageUrl: r.destination_image_url ?? null,
@@ -650,7 +651,7 @@ export class SupabaseDb implements Db {
         mode: j.mode,
         destinationLat: j.destination_lat ?? null,
         destinationLng: j.destination_lng ?? null,
-        routePolyline: j.route_polyline ?? null,
+        routePolyline: j.live_route_polyline ?? j.route_polyline ?? null,
         routeSteps: j.route_steps ?? null,
         vehicleImageUrl: j.vehicle_image_url ?? null,
         lastLocation: last ? { lat: last.lat, lng: last.lng, recordedAt: last.recordedAt } : null,
@@ -813,6 +814,20 @@ export class SupabaseDb implements Db {
     check(await this.sb.from('journeys').update({ sharing_paused: paused }).eq('id', journeyId), 'set sharing paused');
   }
 
+  async setLiveRoute(journeyId: string, polyline: string): Promise<boolean> {
+    const rows = check(
+      await this.sb
+        .from('journeys')
+        .update({ live_route_polyline: polyline })
+        .eq('id', journeyId)
+        .eq('sharing_paused', false)
+        .in('status', OPEN)
+        .select('id'),
+      'set live route',
+    ) as Row[];
+    return rows.length > 0;
+  }
+
   async markOverdue(nowIso: string): Promise<number> {
     const res = await this.sb.rpc('mark_overdue_journeys', { now_ts: nowIso });
     return Number(check(res, 'mark overdue') ?? 0);
@@ -864,16 +879,18 @@ export class SupabaseDb implements Db {
     return this.toLink(check(res, 'create watch link') as Row);
   }
 
-  async revokeWatchLinks(journeyId: string, ownerId: string): Promise<void> {
-    check(
+  async revokeWatchLinks(journeyId: string, ownerId: string): Promise<string[]> {
+    const rows = check(
       await this.sb
         .from('watch_links')
         .update({ revoked_at: new Date().toISOString() })
         .eq('journey_id', journeyId)
         .eq('owner_id', ownerId)
-        .is('revoked_at', null),
+        .is('revoked_at', null)
+        .select('token'),
       'revoke watch links',
-    );
+    ) as Row[];
+    return rows.map((r) => r.token as string);
   }
 
   async getWatchLink(token: string): Promise<WatchLink | null> {
