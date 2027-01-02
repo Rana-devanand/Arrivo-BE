@@ -50,7 +50,7 @@ export function watchRoutes(db: Db): Router {
       mode: journey.mode,
       destinationLat: journey.destinationLat,
       destinationLng: journey.destinationLng,
-      routePolyline: open ? journey.routePolyline : null,
+      routePolyline: open ? (journey.liveRoutePolyline ?? journey.routePolyline) : null,
       note: journey.note,
       // Location is shown only while the journey is in progress.
       lastLocation: last ? { lat: last.lat, lng: last.lng, recordedAt: last.recordedAt } : null,

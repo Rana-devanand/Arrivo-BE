@@ -2,6 +2,7 @@ import type { Express } from 'express';
 
 import { createApp } from './app.js';
 import { loadConfig, type Config } from './config.js';
+import { withLiveCache } from './db/cachedDb.js';
 import { MemoryDb } from './db/memoryDb.js';
 import { SupabaseDb } from './db/supabaseDb.js';
 import type { Db } from './db/types.js';
@@ -11,6 +12,7 @@ import { googlePlaces, noPlaces, type PlacesProvider } from './lib/places.js';
 import type { BillingConfig } from './lib/dodo.js';
 import { errorText, logError, logInfo } from './lib/log.js';
 import { fcmSender, setPushSender } from './lib/push.js';
+import { upstash } from './lib/redis.js';
 import { googleRouting, noRouting } from './lib/routing.js';
 import { metaWhatsApp, setWhatsAppSender } from './lib/whatsapp.js';
 import { googleNearbyServices, noNearbyServices } from './lib/nearbyServices.js';
@@ -85,10 +87,15 @@ export function smsFrom(config: Config): SmsVerifier {
 export function createFromEnv(): { app: Express; db: Db; config: Config; places: PlacesProvider } {
   const config = loadConfig();
 
-  const db: Db =
+  const store: Db =
     config.DB_DRIVER === 'supabase'
       ? new SupabaseDb(config.SUPABASE_URL as string, config.SUPABASE_SERVICE_ROLE_KEY as string)
       : new MemoryDb();
+  const redisOn = !!config.UPSTASH_REDIS_REST_URL && !!config.UPSTASH_REDIS_REST_TOKEN;
+  const db = redisOn
+    ? withLiveCache(store, upstash(config.UPSTASH_REDIS_REST_URL as string, config.UPSTASH_REDIS_REST_TOKEN as string), `arrivo:${config.NODE_ENV}:`)
+    : store;
+  logInfo(`[redis] live cache: ${redisOn ? 'on (Upstash)' : 'off (set UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN)'}`);
 
   const mailer = config.RESEND_API_KEY ? resendMailer({ apiKey: config.RESEND_API_KEY, from: config.MAIL_FROM }) : noopMailer;
   const places = config.GOOGLE_PLACES_API_KEY ? googlePlaces(config.GOOGLE_PLACES_API_KEY) : noPlaces;

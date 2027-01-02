@@ -141,6 +141,16 @@ Run them in order with `supabase db push` (from `backend/`):
 | `DODO_PRODUCT_FAMILY_YEARLY` | | the Dodo product id of Arrivo Plus Family ($49 a year). Empty = Family shows "not open yet". Family members: `GET /v1/family`, `POST /v1/family/members {email}`, `DELETE /v1/family/members/:id` (unanswered invitations only), `GET /v1/family/invites`, `POST /v1/family/invites/:id/accept|decline` |
 | `MAIL_FROM` | `Arrivo <invites@tryarrivo.com>` | sender; the domain must be verified in Resend |
 
+### Live cache (Upstash Redis, optional)
+
+Set `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` and the live map polls are answered from Redis
+(`src/db/cachedDb.ts`). Use one Redis database per environment, in the same region as the API.
+
+- The database stays the truth: changes are written there first, then the Redis copy is replaced.
+- Locations are saved to the database once a minute per journey, and when the journey ends.
+- A row edited by hand in Supabase can take up to 60 seconds to show.
+- Redis down or not set: everything uses the database.
+
 ## Logs: did the notification go out?
 
 Search the log for `[push]` and `[progress]`. Lines never contain tokens, coordinates, place names or emails, only ids, counts and Firebase error codes. On Vercel: Project > Logs (or `vercel logs <deployment-url>`).

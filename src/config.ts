@@ -28,6 +28,12 @@ const schema = z
      * Set it only to force one address.
      */
     WATCH_BASE_URL: z.string().optional(),
+    /**
+     * Upstash Redis (REST API), which answers the live map polls instead of the database. Optional: without both
+     * values everything reads the database. Use one Redis database per environment.
+     */
+    UPSTASH_REDIS_REST_URL: z.string().url().optional().or(z.literal('')),
+    UPSTASH_REDIS_REST_TOKEN: z.string().optional(),
     RESEND_API_KEY: z.string().optional(),
     /** Lets a scheduler call GET /v1/internal/overdue (for hosts without timers, e.g. Vercel). */
     CRON_SECRET: z.string().min(16).optional(),
@@ -106,7 +112,9 @@ const trimSlash = (s: string) => s.trim().replace(/\/+$/, '');
  */
 export function watchBaseUrl(c: SiteEnv): string {
   const explicit = c.WATCH_BASE_URL?.trim();
-  if (explicit) return trimSlash(explicit);
+  // An address on a laptop, copied to the live server by mistake, would open for nobody.
+  const onlyHere = c.NODE_ENV === 'production' && /^https?:\/\/(localhost|127\.0\.0\.1)(?=[:/]|$)/i.test(explicit ?? '');
+  if (explicit && !onlyHere) return trimSlash(explicit);
   const site = c.NODE_ENV === 'production' ? (c.SITE_URL?.trim() || PROD_SITE_URL) : DEV_SITE_URL;
   return `${trimSlash(site)}/watch`;
 }

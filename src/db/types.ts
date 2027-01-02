@@ -144,6 +144,8 @@ export interface Db {
   /** Compare-and-set like [claimProgressUpdate], so one quiet spell is reported once. */
   claimStaleAlert(journeyId: string, previous: string | null, nowIso: string): Promise<boolean>;
   setSharingPaused(journeyId: string, paused: boolean): Promise<void>;
+  /** Saves the route contacts see. False (and nothing saved) while sharing is paused or once the journey ended. */
+  setLiveRoute(journeyId: string, polyline: string): Promise<boolean>;
   /**
    * Takes the right to send the next progress update: succeeds only if
    * `lastProgressAt` still equals [previous], so concurrent callers send once.
@@ -157,7 +159,8 @@ export interface Db {
   getLastLocation(journeyId: string): Promise<LocationPoint | null>;
 
   createWatchLink(link: Omit<WatchLink, 'revokedAt'>): Promise<WatchLink>;
-  revokeWatchLinks(journeyId: string, ownerId: string): Promise<void>;
+  /** Turns the links off and returns the tokens that were on. */
+  revokeWatchLinks(journeyId: string, ownerId: string): Promise<string[]>;
   getWatchLink(token: string): Promise<WatchLink | null>;
 
   createSos(ownerId: string, input: { journeyId: string | null; lat: number | null; lng: number | null }): Promise<SosEvent>;

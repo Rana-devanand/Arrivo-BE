@@ -401,7 +401,7 @@ export class MemoryDb implements Db {
         mode: j.mode,
         destinationLat: j.destinationLat,
         destinationLng: j.destinationLng,
-        routePolyline: j.routePolyline,
+        routePolyline: j.liveRoutePolyline ?? j.routePolyline,
         routeSteps: j.routeSteps,
         vehicleImageUrl: j.vehicleImageUrl,
         lastLocation: last ? { lat: last.lat, lng: last.lng, recordedAt: last.recordedAt } : null,
@@ -543,6 +543,13 @@ export class MemoryDb implements Db {
     if (j) j.sharingPaused = paused;
   }
 
+  async setLiveRoute(journeyId: string, polyline: string): Promise<boolean> {
+    const j = this.journeys.get(journeyId);
+    if (!j || j.sharingPaused || !OPEN.includes(j.status)) return false;
+    j.liveRoutePolyline = polyline;
+    return true;
+  }
+
   async addLocationPoints(journeyId: string, points: LocationPoint[]): Promise<void> {
     const list = this.points.get(journeyId) ?? [];
     list.push(...points);
@@ -570,10 +577,14 @@ export class MemoryDb implements Db {
     return l;
   }
 
-  async revokeWatchLinks(journeyId: string, ownerId: string): Promise<void> {
+  async revokeWatchLinks(journeyId: string, ownerId: string): Promise<string[]> {
+    const off: string[] = [];
     for (const l of this.links.values()) {
-      if (l.journeyId === journeyId && l.ownerId === ownerId) l.revokedAt = new Date().toISOString();
+      if (l.journeyId !== journeyId || l.ownerId !== ownerId || l.revokedAt) continue;
+      l.revokedAt = new Date().toISOString();
+      off.push(l.token);
     }
+    return off;
   }
 
   async getWatchLink(token: string): Promise<WatchLink | null> {

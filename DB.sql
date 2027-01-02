@@ -55,6 +55,7 @@ CREATE TABLE public.journeys (
   origin_lat double precision,
   origin_lng double precision,
   route_polyline text,
+  live_route_polyline text,
   route_steps jsonb,
   vehicle_image_url text,
   track_token text,

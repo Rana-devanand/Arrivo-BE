@@ -27,6 +27,8 @@ describe('where watch links point (dev on localhost, production from the environ
   it('an explicit WATCH_BASE_URL always wins, without a trailing slash', () => {
     expect(watchBaseUrl({ NODE_ENV: 'production', WATCH_BASE_URL: 'https://x.test/w/' })).toBe('https://x.test/w');
     expect(watchBaseUrl({ NODE_ENV: 'development', WATCH_BASE_URL: 'https://x.test/w' })).toBe('https://x.test/w');
+    expect(watchBaseUrl({ NODE_ENV: 'production', WATCH_BASE_URL: 'http://localhost:3000/watch' })).toBe(`${PROD_SITE_URL}/watch`);
+    expect(watchBaseUrl({ NODE_ENV: 'development', WATCH_BASE_URL: 'http://localhost:3001/watch' })).toBe('http://localhost:3001/watch');
     expect(watchBaseUrl({ WATCH_BASE_URL: '   ' })).toBe(`${DEV_SITE_URL}/watch`); // blank means unset
   });
 

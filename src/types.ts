@@ -284,6 +284,8 @@ export interface Journey {
   contactIds: string[];
   /** When contacts were last told the location stopped updating (FR-TRK-22). */
   staleAlertAt?: string | null;
+  /** The new route after the traveller left the planned one, or null. Contacts see it; the detour check keeps using routePolyline. */
+  liveRoutePolyline?: string | null;
   /** The traveller paused sharing: silence is expected, not a problem. */
   sharingPaused?: boolean;
   /** Ask the traveller about breakfast, lunch and dinner on a long trip, and tell their contacts the answer. */
